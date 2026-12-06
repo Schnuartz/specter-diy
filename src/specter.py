@@ -3,6 +3,7 @@ import gc
 import json
 from io import BytesIO
 import asyncio
+import platform
 
 from platform import (
     CriticalErrorWipeImmediately,
@@ -528,15 +529,33 @@ class Specter:
         return self.SETTINGS_DIR+"/global.settings"
 
     def load_settings(self, fname=None):
-        settings = {}
+        if fname is None:
+            fname = self.settings_fname
         try:
-            if fname is None:
-                fname = self.settings_fname
+            os.stat(fname)
+        except OSError as e:
+            if not e.args or e.args[0] != 2:  # Only ENOENT means absent.
+                print("Global settings unavailable; using safe defaults:", e)
+                return {}
+            # Let the keystore recover its backup after an interrupted rename.
+            try:
+                os.stat(fname + ".bak")
+            except OSError as backup_error:
+                if backup_error.args and backup_error.args[0] == 2:
+                    return {}
+                print("Global settings backup unavailable; using safe defaults:", backup_error)
+                return {}
+
+        try:
             adata, _ = self.keystore.load_aead(fname, key=self.keystore.settings_key)
             settings = json.loads(adata.decode())
+            if not isinstance(settings, dict):
+                raise ValueError("settings must be an object")
+            return settings
         except Exception as e:
-            print(e)
-        return settings
+            # Global settings only enable opt-in features; defaults are safe.
+            print("Global settings invalid; using safe defaults:", e)
+            return {}
 
     def save_settings(self, settings, fname=None):
         maybe_mkdir(self.SETTINGS_DIR)
@@ -612,11 +631,19 @@ class Specter:
                 return
             # WIPE
             elif menuitem == 123:
+                wipe_note = (
+                    "This erases wallet files, keys, and app data in internal "
+                    "flash and QSPI. SD cards and smartcards are not erased."
+                )
+                if (not platform.simulator and
+                        getattr(platform.pyb, "f469_qspi_disabled", 0)):
+                    wipe_note += (
+                        "\n\nThis firmware cannot access the QSPI chip. "
+                        "Existing data on it will remain."
+                    )
                 if await self.gui.prompt(
-                    "Wiping the device will erase everything in the internal storage!",
-                    "This includes multisig wallet files, keys, apps data etc.\n\n"
-                    "But it doesn't include files stored on SD card or smartcard.\n\n"
-                    "Are you sure?",
+                    "Wipe the device?",
+                    wipe_note + "\n\nAre you sure?",
                 ):
                     self.wipe()
                 return

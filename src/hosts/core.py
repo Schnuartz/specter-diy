@@ -1,4 +1,5 @@
 import asyncio
+import os
 from platform import maybe_mkdir
 from errors import BaseError
 import json
@@ -70,11 +71,36 @@ class Host:
 
     def load_settings(self, keystore):
         try:
+            os.stat(self.settings_fname)
+        except OSError as e:
+            if not e.args or e.args[0] != 2:  # Only ENOENT means absent.
+                self.settings["enabled"] = False
+                print("Host settings unavailable; host disabled:", e)
+                return self.settings
+            # The QSPI fallback keeps a backup if power failed during rename.
+            try:
+                os.stat(self.settings_fname + ".bak")
+            except OSError as backup_error:
+                if backup_error.args and backup_error.args[0] == 2:
+                    return self.settings
+                self.settings["enabled"] = False
+                print("Host settings backup unavailable; host disabled:", backup_error)
+                return self.settings
+
+        try:
             adata, _ = keystore.load_aead(self.settings_fname, key=keystore.settings_key)
             settings = json.loads(adata.decode())
+            if not isinstance(settings, dict):
+                raise ValueError("settings must be an object")
+            if ("enabled" in settings and
+                    not isinstance(settings["enabled"], bool)):
+                raise ValueError("enabled setting must be a boolean")
             self.settings = settings
         except Exception as e:
-            print(e)
+            # Do not let corrupt or unauthenticated settings restore the
+            # host to its enabled-by-default state.
+            self.settings["enabled"] = False
+            print("Host settings invalid; host disabled:", e)
         return self.settings
 
     def save_settings(self, keystore):

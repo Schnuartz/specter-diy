@@ -3,6 +3,12 @@
 set -e
 INFO="\e[1;36m"
 ENDCOLOR="\e[0m"
+F469_DISABLE_QSPI="${F469_DISABLE_QSPI:-0}"
+case "$F469_DISABLE_QSPI" in
+  0) RELEASE_DIR="release" ;;
+  1) RELEASE_DIR="release/defective-qspi" ;;
+  *) echo "F469_DISABLE_QSPI must be 0 or 1" >&2; exit 1 ;;
+esac
 
 usage() {
   echo "Usage: $0 [all|release|main|bootloader|assemble|nobootloader|sign|hash|ownership] ..."
@@ -24,8 +30,10 @@ ${ENDCOLOR}"
   # or commit), otherwise two builders of the same source produce different
   # frozen modules and different firmware hashes. See tools/embed_git_info.py.
   export SPECTER_REPRODUCIBLE_BUILD=1
+  rm -f ./bin/f469-qspi-mode
   make clean
-  make disco USE_DBOOT=1
+  make disco USE_DBOOT=1 F469_DISABLE_QSPI="$F469_DISABLE_QSPI"
+  printf '%s\n' "$F469_DISABLE_QSPI" > ./bin/f469-qspi-mode
 }
 
 run_bootloader() {
@@ -65,26 +73,31 @@ ${ENDCOLOR}"
   fi
   # ---------------------------
 
+  if [ ! -f ./bin/f469-qspi-mode ] || [ "$(cat ./bin/f469-qspi-mode)" != "$F469_DISABLE_QSPI" ]; then
+    echo "Firmware QSPI mode is unknown or differs from this build; run main with the same F469_DISABLE_QSPI value first." >&2
+    exit 1
+  fi
 
-  mkdir -p release
+
+  mkdir -p "$RELEASE_DIR"
 
   python3 ./bootloader/tools/make-initial-firmware.py \
     -s ./bootloader/build/stm32f469disco/startup/release/startup.hex \
     -b ./bootloader/build/stm32f469disco/bootloader/release/bootloader.hex \
     -f ./bin/specter-diy.hex \
-    -bin ./release/initial_firmware.bin
-  echo -e "Initial firmware saved to release/initial_firmware.bin"
+    -bin "$RELEASE_DIR/initial_firmware.bin"
+  echo -e "Initial firmware saved to $RELEASE_DIR/initial_firmware.bin"
 
   python3 ./bootloader/tools/upgrade-generator.py gen \
     -f ./bin/specter-diy.hex \
     -b ./bootloader/build/stm32f469disco/bootloader/release/bootloader.hex \
     -p stm32f469disco \
-    ./release/specter_upgrade.bin
+    "$RELEASE_DIR/specter_upgrade.bin"
 
-  cp ./release/specter_upgrade.bin ./release/specter_upgrade_unsigned.bin
-  echo "Unsigned upgrade file saved to release/specter_upgrade_unsigned.bin"
+  cp "$RELEASE_DIR/specter_upgrade.bin" "$RELEASE_DIR/specter_upgrade_unsigned.bin"
+  echo "Unsigned upgrade file saved to $RELEASE_DIR/specter_upgrade_unsigned.bin"
 
-  HASH=$(python3 ./bootloader/tools/upgrade-generator.py message ./release/specter_upgrade.bin)
+  HASH=$(python3 ./bootloader/tools/upgrade-generator.py message "$RELEASE_DIR/specter_upgrade.bin")
   echo "
 ╔════════════════════════════════════════════════════════════════════════════════╗
 ║                        Message to sign with vendor keys:                       ║
@@ -102,12 +115,13 @@ ${ENDCOLOR}"
 
   # Same deterministic provenance as the bootloader release build.
   export SPECTER_REPRODUCIBLE_BUILD=1
-  mkdir -p release
+  rm -f ./bin/f469-qspi-mode
+  mkdir -p "$RELEASE_DIR"
   make clean
-  make disco
-  cp ./bin/specter-diy.bin ./release/disco-nobootloader.bin
-  cp ./bin/specter-diy.hex ./release/disco-nobootloader.hex
-  echo -e "Standard firmware without bootloader saved to release/disco-nobootloader.{bin,hex}"
+  make disco F469_DISABLE_QSPI="$F469_DISABLE_QSPI"
+  cp ./bin/specter-diy.bin "$RELEASE_DIR/disco-nobootloader.bin"
+  cp ./bin/specter-diy.hex "$RELEASE_DIR/disco-nobootloader.hex"
+  echo -e "Firmware without bootloader saved to $RELEASE_DIR/disco-nobootloader.{bin,hex}"
   echo -e "The BIN image can be flashed directly to a development board without the secure bootloader."
 }
 
@@ -118,7 +132,7 @@ ${ENDCOLOR}"
 
   # --- Dependency checks ---
   REQUIRED_FILES=(
-    "./release/specter_upgrade.bin"
+    "$RELEASE_DIR/specter_upgrade.bin"
   )
 
   MISSING=0
@@ -142,7 +156,7 @@ ${ENDCOLOR}"
     if [ -z "$SIGNATURE" ]; then
       break
     fi
-    python3 ./bootloader/tools/upgrade-generator.py import-sig -s "$SIGNATURE" ./release/specter_upgrade.bin
+    python3 ./bootloader/tools/upgrade-generator.py import-sig -s "$SIGNATURE" "$RELEASE_DIR/specter_upgrade.bin"
     echo "Signature added: ${SIGNATURE}"
   done
 }
@@ -152,12 +166,12 @@ run_hash() {
 ═════════════════════════ Hashes of the binaries: ═════════════════════════
 ${ENDCOLOR}"
 
-  mkdir -p release
-  cd release
+  mkdir -p "$RELEASE_DIR"
+  cd "$RELEASE_DIR"
   sha256sum *.bin > sha256.txt
   cat sha256.txt
   echo "
-Hashes saved to release/sha256.txt file.
+Hashes saved to $RELEASE_DIR/sha256.txt file.
 "
   cd -
 }

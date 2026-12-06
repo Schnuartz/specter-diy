@@ -2,6 +2,7 @@ from .core import Host, HostError
 import pyb
 import time
 import asyncio
+import platform
 from platform import simulator, config, delete_recursively, file_exists, sync
 import gc
 import lvgl as lv
@@ -32,9 +33,15 @@ DELAY_AFTER_FACTORY_RESET = 200
 CHUNK_TIMEOUT = 0.5
 
 # ------ GM65 Scanner
-# Header:0x7E 0x00 Types:0x08 Lens:0x01 Address:0x00D9 Data:0x55 (Restore to user setting) - 0x50 (Restore to factory setting) CRC: 0xABCD (no checksum)
+# Write frame: 0x7E 0x00 | 0x08 (write) | Len | Address(2) | Data | CRC(2)
+# Refs are to the GM65-S User Manual, chapter 9 "Serial Port Instruction":
+# https://github.com/3rdIteration/SerialBarcodeReaderTools/blob/master/Manuals/GM65/GM65-S-UserManual.pdf
+#   - CRC may be 0xAB 0xCD when checking is not required (ch. 9.1, p.41)
+#   - a successful write is ACKed with 0x02 0x00 0x00 0x01 0x00 0x33 0x31 (== SUCCESS, ch. 9.3, p.44)
 HEADER = b"\x7E\x00"
 CRC_NO_CHECKSUM = b"\xAB\xCD"
+# Zone bit 0x00D9 (write-only), data 0x55 = "reset to defaults" (register table, p.61).
+# Per default parameters (Form 2-1, p.6) this also puts the UART back to 9600 baud.
 FACTORY_RESET_CMD = HEADER + b"\x08\x01\x00\xD9\x55" + CRC_NO_CHECKSUM
 
 """ We switch the scanner to continuous mode to initiate scanning and
@@ -268,12 +275,28 @@ class QRHost(Host):
         res = self.query(self._build_cmd_m3y(command))
         return self._parse_response_m3y(res)
 
+    def _crc16_ccitt(self, data: bytes):
+        """CRC-CCITT used by the GM65 serial protocol (poly 0x1021, init 0)."""
+        crc = 0
+        for byte in data:
+            crc ^= byte << 8
+            for _ in range(8):
+                if crc & 0x8000:
+                    crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+                else:
+                    crc = (crc << 1) & 0xFFFF
+        return crc
+
     def _get_setting_once(self, addr: bytes):
         # only for 1 byte settings
         res = self.query(HEADER + b"\x07\x01" + addr + b"\x01" + CRC_NO_CHECKSUM)
-        if res is None or len(res) != SUCCESS_LEN:
+        if (res is None or len(res) != SUCCESS_LEN or
+                res[:4] != b"\x02\x00\x00\x01"):
             return None
-        return res[-3]
+        expected_crc = (res[-2] << 8) | res[-1]
+        if self._crc16_ccitt(res[2:-2]) != expected_crc:
+            return None
+        return res[4]
 
     def get_setting(self, addr: bytes, retries=3, retry_delay_ms=RETRY_DELAY_MS>>1, invalid_values=None):
         for _ in range(retries):
@@ -567,6 +590,8 @@ class QRHost(Host):
         if not self._initial_reset_marker:
             return
         try:
+            if platform.is_qspi_path(self._initial_reset_marker):
+                platform.ensure_qspi_space(1)
             with open(self._initial_reset_marker, "wb") as f:
                 f.write(b"1")
             sync()
@@ -599,7 +624,27 @@ class QRHost(Host):
             return bool(res)
         
         if self.scanner_model == MODEL_GM65:
-            return bool(self.query(FACTORY_RESET_CMD))
+            # factory reset restores the GM65 to its 9600 baud default,
+            # so the host UART has to follow or configure_gm65() will
+            # talk to the scanner at the wrong baudrate (see issue #355)
+            previous_baudrate = self.baudrate
+            acknowledged = self.query(FACTORY_RESET_CMD) == SUCCESS
+            if self.baudrate != BAUD_RATE_9600:
+                self._set_baud(BAUD_RATE_9600)
+
+            # The reset can succeed while its ACK is lost during the UART
+            # baud-rate change. Verify the reset-specific default at 9600
+            # baud before declaring success.
+            if not acknowledged:
+                time.sleep_ms(DELAY_AFTER_FACTORY_RESET)
+                # Continuous mode (bits 1:0 == 10) is the documented GM65
+                # factory default; configure_gm65 changes this to command mode.
+                reset_mode = self.get_setting(SETTINGS_ADDR, retries=1)
+                if reset_mode is not None and reset_mode & 0x03 == 0x02:
+                    acknowledged = True
+                elif previous_baudrate != BAUD_RATE_9600:
+                    self._set_baud(previous_baudrate)
+            return acknowledged
         return False
     
     def _pre_reset_scanner(self):

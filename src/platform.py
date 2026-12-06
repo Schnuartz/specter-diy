@@ -5,6 +5,7 @@ import pyb
 import gc
 
 simulator = (sys.platform in ["linux", "darwin"])
+FLASH_QSPI_RESERVE_BYTES = 16 * 1024
 
 
 # Build metadata injected at boot time. Defaults represent the minimum
@@ -44,6 +45,19 @@ class CriticalErrorWipeImmediately(Exception):
 
 
 def maybe_mkdir(path):
+    # Check before allocating a directory or growing its parent on the shared
+    # internal-flash fallback. Existing directories need no new allocation.
+    if is_qspi_path(path):
+        try:
+            os.stat(path)
+            return
+        except OSError as e:
+            if not e.args or e.args[0] != 2:  # ENOENT
+                raise
+            ensure_qspi_space(1)
+        os.mkdir(path)
+        os.sync()
+        return
     try:
         os.mkdir(path)
     except:
@@ -116,7 +130,34 @@ class SDCard:
 
 def fpath(fname):
     """A small function to avoid % storage_root everywhere"""
+    # Only the explicitly configured defective-board firmware may redirect
+    # QSPI. A mount failure on a normal build must remain visible.
+    if not simulator and (fname == "/qspi" or fname.startswith("/qspi/")):
+        if getattr(pyb, "f469_qspi_disabled", 0):
+            fname = "/flash/qspi" + fname[5:]
+        else:
+            os.stat("/qspi")
     return "%s%s" % (config.storage_root, fname)
+
+
+def is_qspi_path(path):
+    """Return whether path belongs to the limited QSPI replacement area."""
+    return (not simulator and
+            (path == "/flash/qspi" or path.startswith("/flash/qspi/")))
+
+
+def ensure_qspi_space(required_bytes):
+    """Keep a reserved internal-flash area available for keystore writes."""
+    if simulator or required_bytes <= 0:
+        return
+    stats = os.statvfs("/flash")
+    block_size = stats[0]
+    free_bytes = block_size * stats[3]
+    # Round up the file allocation and budget two additional filesystem
+    # blocks for a directory entry, parent growth and allocation metadata.
+    allocation = ((required_bytes + block_size - 1) // block_size + 2) * block_size
+    if free_bytes < FLASH_QSPI_RESERVE_BYTES + allocation:
+        raise OSError(28)  # ENOSPC
 
 
 if simulator:
@@ -265,10 +306,12 @@ def get_preallocated_ram():
         return sdram.preallocated_ptr(), sdram.preallocated_size()
 
 def sync():
-    try:
-        os.sync()
-    except:
-        pass
+    # The Unix simulator has no os.sync(); its files are test fixtures and do
+    # not need a hardware persistence barrier. On-device, propagate failures so
+    # callers never treat an unflushed write as durable.
+    if simulator:
+        return
+    os.sync()
 
 
 def file_exists(fname: str) -> bool:
@@ -365,6 +408,13 @@ def wipe():
     256 - 447:   internal flash
     448 - 33215: QSPI
     """
+    qspi_mounted = False
+    if not simulator:
+        try:
+            os.stat("/qspi")
+            qspi_mounted = True
+        except:
+            pass
     # delete files normally in simulator
     try:
         delete_recursively(fpath("/flash"))
@@ -374,15 +424,47 @@ def wipe():
     # on real hardware overwrite flash with random data
     if not simulator:
         os.umount("/flash")
-        os.umount("/qspi")
+        if qspi_mounted:
+            os.umount("/qspi")
         f = pyb.Flash()
         block_size = f.ioctl(5, None)
-        # wipe internal flash with random bytes
-        for i in range(256, 450):
-            b = os.urandom(block_size)
-            f.writeblocks(i, b)
-            del b
-            gc.collect()
+        block_count = f.ioctl(4, None)
+        if block_size <= 0 or block_count < 448:
+            raise OSError("Flash block map is invalid; wipe aborted")
+
+        # Internal flash occupies blocks 256-447. The block count is reported
+        # by pyb.Flash and includes QSPI only when that device is enabled.
+        qspi_disabled = bool(getattr(pyb, "f469_qspi_disabled", 0))
+        wipe_ranges = [(256, 448)]
+        if not qspi_disabled:
+            if block_count <= 448:
+                raise OSError("QSPI is enabled but is missing from the flash map")
+            wipe_ranges.append((448, block_count))
+        else:
+            print("Warning: QSPI is disabled; only internal flash can be wiped.")
+
+        for first_block, end_block in wipe_ranges:
+            block = first_block
+            while block < end_block:
+                blocks = min(8, end_block - block)
+                data = os.urandom(blocks * block_size)
+                if f.writeblocks(block, data) != 0:
+                    raise OSError("Failed to overwrite flash block %d" % block)
+                # The regular block read may return the dirty writeback cache.
+                # Flush first, then verify using the driver path that bypasses it.
+                if f.ioctl(3, None) != 0:
+                    raise OSError("Failed to flush flash blocks %d-%d" % (block, block + blocks - 1))
+                verify = bytearray(len(data))
+                if (not hasattr(f, "readblocks_persistent") or
+                        f.readblocks_persistent(block, verify) != 0 or verify != data):
+                    raise OSError("Flash wipe verification failed at block %d" % block)
+                block += blocks
+                del data
+                del verify
+                gc.collect()
+
+        if f.ioctl(3, None) != 0:
+            raise OSError("Failed to flush flash after wipe")
     # mpy will reformat fs on reboot
     reboot()
 
