@@ -100,9 +100,8 @@ class RAMKeyStore(KeyStore):
 
     @staticmethod
     def _fallback_sync():
-        # Unlike platform.sync(), errors must not be hidden during replacement.
-        if not platform.simulator:
-            os.sync()
+        # Replacement barriers must propagate storage flush failures.
+        platform.sync()
 
     def _fallback_recover(self, path, key):
         backup = path + ".bak"

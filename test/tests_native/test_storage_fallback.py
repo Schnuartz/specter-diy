@@ -1,7 +1,8 @@
-import os
 import builtins
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +45,17 @@ class StorageFallbackTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 platform.fpath("/qspi/wallets")
 
+    def test_platform_sync_skips_simulator_and_propagates_hardware_errors(self):
+        with patch.object(platform, "simulator", True), \
+             patch.object(platform.os, "sync") as os_sync:
+            platform.sync()
+            os_sync.assert_not_called()
+
+        with patch.object(platform, "simulator", False), \
+             patch.object(platform.os, "sync", side_effect=OSError(5)):
+            with self.assertRaises(OSError):
+                platform.sync()
+
     def test_reserve_accounts_for_allocation_and_fails_closed(self):
         with patch.object(platform, "simulator", False), \
              patch.object(platform.os, "statvfs", return_value=(512, 512, 100, 34, 34, 0, 0, 0, 0, 0)):
@@ -55,7 +67,75 @@ class StorageFallbackTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 platform.ensure_qspi_space(1)
 
-    def test_failed_wallet_load_preserves_existing_and_partial_wallets(self):
+    def test_flash_wipe_requires_flushed_persistent_readback(self):
+        class FakeFlash:
+            instance = None
+
+            def __init__(self):
+                self.pending = {}
+                self.persisted = {}
+                self.raw_reads = 0
+                self.flushes = 0
+                FakeFlash.instance = self
+
+            def ioctl(self, command, _arg):
+                if command == 4:
+                    return 448
+                if command == 5:
+                    return 512
+                if command == 3:
+                    self.flushes += 1
+                    if failure == "flush" or (failure == "final_flush" and self.flushes > 1):
+                        return -5
+                    self.persisted.update(self.pending)
+                    self.pending.clear()
+                    return 0
+                return 0
+
+            def writeblocks(self, block, data):
+                for offset in range(0, len(data), 512):
+                    self.pending[block + offset // 512] = bytes(data[offset:offset + 512])
+                return 0
+
+            def readblocks(self, _block, _data):
+                raise AssertionError("wipe verification must bypass the writeback cache")
+
+            def readblocks_persistent(self, block, data):
+                self.raw_reads += 1
+                if failure == "read":
+                    return -5
+                for offset in range(0, len(data), 512):
+                    value = self.persisted.get(block + offset // 512, bytes(512))
+                    data[offset:offset + 512] = value
+                if failure == "mismatch" and self.raw_reads == 1:
+                    data[0] ^= 1
+                return 0
+
+        for failure in ("success", "flush", "final_flush", "read", "mismatch"):
+            with self.subTest(failure=failure):
+                FakeFlash.instance = None
+                with patch.object(platform, "simulator", False), \
+                     patch.object(platform, "delete_recursively"), \
+                     patch.object(platform.os, "umount", create=True), \
+                     patch.object(platform.pyb, "Flash", FakeFlash, create=True), \
+                     patch.object(platform.pyb, "f469_qspi_disabled", 1, create=True), \
+                     patch.object(platform, "reboot") as reboot:
+                    if failure == "success":
+                        platform.wipe()
+                        self.assertTrue(reboot.called)
+                        self.assertGreater(FakeFlash.instance.raw_reads, 0)
+                        self.assertGreater(FakeFlash.instance.flushes, 0)
+                    else:
+                        with self.assertRaises(OSError):
+                            platform.wipe()
+                        reboot.assert_not_called()
+                        if failure == "flush":
+                            self.assertEqual(FakeFlash.instance.raw_reads, 0)
+                        if failure == "final_flush":
+                            self.assertGreater(FakeFlash.instance.raw_reads, 0)
+                if failure == "read":
+                    self.assertEqual(FakeFlash.instance.raw_reads, 1)
+    def test_corrupt_wallet_does_not_block_or_get_deleted_with_healthy_wallet(self):
         clear_testdir()
         try:
             ks = get_keystore()
@@ -67,11 +147,97 @@ class StorageFallbackTest(unittest.TestCase):
             os.mkdir(partial)
             with open(partial + "/descriptor", "wb") as f:
                 f.write(b"interrupted write")
-            with self.assertRaises(WalletError):
-                manager.load_wallets()
+            loaded = manager.load_wallets()
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0].path, manager.path + "/0")
+            self.assertEqual(len(manager.wallet_load_errors), 1)
             self.assertTrue(os.path.exists(partial + "/descriptor"))
             with open(default_descriptor, "rb") as f:
                 self.assertEqual(f.read(), original)
+        finally:
+            clear_testdir()
+
+    def test_interrupted_transactional_wallet_creation_at_each_persistence_step(self):
+        failures = ("mkdir", "descriptor", "meta", "pre_sync", "verify", "rename", "post_sync")
+        for failure in failures:
+            with self.subTest(failure=failure):
+                clear_testdir()
+                try:
+                    manager = get_wallets_app(get_keystore(), "regtest").manager
+                    final_path = manager.path + "/1"
+                    stage_path = manager.path + "/.pending-wallet-1"
+                    descriptor = str(manager.wallets[0].descriptor)
+                    wallet = manager.WalletClass.parse("Transaction test&" + descriptor)
+                    real_mkdir, real_rename = os.mkdir, os.rename
+                    real_platform_sync = platform.sync
+                    real_save = manager.keystore.save_aead
+                    real_from_path = manager.WalletClass.from_path
+                    sync_calls = [0]
+
+                    def injected_mkdir(path, *args, **kwargs):
+                        if failure == "mkdir" and path == stage_path:
+                            raise OSError(5)
+                        return real_mkdir(path, *args, **kwargs)
+
+                    def injected_save(path, *args, **kwargs):
+                        if ((failure == "descriptor" and path.endswith("/descriptor")) or
+                                (failure == "meta" and path.endswith("/meta"))):
+                            raise OSError(5)
+                        return real_save(path, *args, **kwargs)
+
+                    def injected_sync():
+                        # Inject only at the two transaction barriers. File
+                        # writes have their own sync calls inside the keystore.
+                        if sys._getframe(1).f_code.co_name == "_save_wallet_transactionally":
+                            sync_calls[0] += 1
+                            if ((failure == "pre_sync" and sync_calls[0] == 1) or
+                                    (failure == "post_sync" and sync_calls[0] == 2)):
+                                raise OSError(5)
+                        return real_platform_sync()
+
+                    def injected_from_path(path, keystore):
+                        if failure == "verify" and path == stage_path:
+                            raise WalletError("injected verification failure")
+                        return real_from_path(path, keystore)
+
+                    def injected_rename(source, target):
+                        if failure == "rename" and source == stage_path:
+                            raise OSError(5)
+                        return real_rename(source, target)
+
+                    with patch.object(os, "mkdir", side_effect=injected_mkdir), \
+                         patch.object(os, "rename", side_effect=injected_rename), \
+                         patch.object(platform, "sync", injected_sync), \
+                         patch.object(platform, "simulator", False), \
+                         patch.object(manager.keystore, "save_aead", side_effect=injected_save), \
+                         patch.object(manager.WalletClass, "from_path", side_effect=injected_from_path):
+                        with self.assertRaises((OSError, WalletError), msg=failure):
+                            manager.add_wallet(wallet)
+                    if failure == "post_sync":
+                        self.assertTrue(os.path.exists(final_path))
+                        self.assertFalse(os.path.exists(stage_path))
+                        loaded = manager.load_wallets()
+                        self.assertEqual(len(loaded), 2)
+                    else:
+                        self.assertFalse(os.path.exists(final_path))
+                        self.assertFalse(os.path.exists(stage_path))
+                        self.assertEqual(len(manager.wallets), 1)
+                    self.assertTrue(os.path.exists(manager.path + "/0/descriptor"))
+                finally:
+                    clear_testdir()
+
+    def test_abandoned_wallet_staging_directory_is_recovered_without_touching_wallets(self):
+        clear_testdir()
+        try:
+            manager = get_wallets_app(get_keystore(), "regtest").manager
+            pending = manager.path + "/.pending-wallet-4"
+            os.mkdir(pending)
+            with open(pending + "/descriptor", "wb") as f:
+                f.write(b"interrupted transaction")
+            loaded = manager.load_wallets()
+            self.assertEqual(len(loaded), 1)
+            self.assertFalse(os.path.exists(pending))
+            self.assertTrue(os.path.exists(manager.path + "/0/descriptor"))
         finally:
             clear_testdir()
 

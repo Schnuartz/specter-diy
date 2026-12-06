@@ -306,10 +306,12 @@ def get_preallocated_ram():
         return sdram.preallocated_ptr(), sdram.preallocated_size()
 
 def sync():
-    try:
-        os.sync()
-    except:
-        pass
+    # The Unix simulator has no os.sync(); its files are test fixtures and do
+    # not need a hardware persistence barrier. On-device, propagate failures so
+    # callers never treat an unflushed write as durable.
+    if simulator:
+        return
+    os.sync()
 
 
 def file_exists(fname: str) -> bool:
@@ -448,8 +450,13 @@ def wipe():
                 data = os.urandom(blocks * block_size)
                 if f.writeblocks(block, data) != 0:
                     raise OSError("Failed to overwrite flash block %d" % block)
+                # The regular block read may return the dirty writeback cache.
+                # Flush first, then verify using the driver path that bypasses it.
+                if f.ioctl(3, None) != 0:
+                    raise OSError("Failed to flush flash blocks %d-%d" % (block, block + blocks - 1))
                 verify = bytearray(len(data))
-                if (f.readblocks(block, verify) != 0 or verify != data):
+                if (not hasattr(f, "readblocks_persistent") or
+                        f.readblocks_persistent(block, verify) != 0 or verify != data):
                     raise OSError("Flash wipe verification failed at block %d" % block)
                 block += blocks
                 del data

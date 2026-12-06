@@ -816,7 +816,7 @@ class WalletManager(BaseApp):
         os.mkdir(staging_path)
         try:
             wallet.save(self.keystore, path=staging_path)
-            os.sync()
+            platform.sync()
 
             # Authenticate and parse both files before making the folder
             # visible as a wallet.
@@ -830,7 +830,7 @@ class WalletManager(BaseApp):
             if self._path_exists(final_path):
                 raise WalletError("Wallet path already exists")
             os.rename(staging_path, final_path)
-            os.sync()
+            platform.sync()
             wallet.path = final_path
             return wallet
         except Exception:
@@ -838,7 +838,7 @@ class WalletManager(BaseApp):
             try:
                 if self._path_exists(staging_path):
                     platform.delete_recursively(staging_path, include_self=True)
-                    os.sync()
+                    platform.sync()
             except Exception:
                 pass
             raise
