@@ -426,12 +426,38 @@ def wipe():
             os.umount("/qspi")
         f = pyb.Flash()
         block_size = f.ioctl(5, None)
-        # wipe internal flash with random bytes
-        for i in range(256, 450):
-            b = os.urandom(block_size)
-            f.writeblocks(i, b)
-            del b
-            gc.collect()
+        block_count = f.ioctl(4, None)
+        if block_size <= 0 or block_count < 448:
+            raise OSError("Flash block map is invalid; wipe aborted")
+
+        # Internal flash occupies blocks 256-447. The block count is reported
+        # by pyb.Flash and includes QSPI only when that device is enabled.
+        qspi_disabled = bool(getattr(pyb, "f469_qspi_disabled", 0))
+        wipe_ranges = [(256, 448)]
+        if not qspi_disabled:
+            if block_count <= 448:
+                raise OSError("QSPI is enabled but is missing from the flash map")
+            wipe_ranges.append((448, block_count))
+        else:
+            print("Warning: QSPI is disabled; only internal flash can be wiped.")
+
+        for first_block, end_block in wipe_ranges:
+            block = first_block
+            while block < end_block:
+                blocks = min(8, end_block - block)
+                data = os.urandom(blocks * block_size)
+                if f.writeblocks(block, data) != 0:
+                    raise OSError("Failed to overwrite flash block %d" % block)
+                verify = bytearray(len(data))
+                if (f.readblocks(block, verify) != 0 or verify != data):
+                    raise OSError("Flash wipe verification failed at block %d" % block)
+                block += blocks
+                del data
+                del verify
+                gc.collect()
+
+        if f.ioctl(3, None) != 0:
+            raise OSError("Failed to flush flash after wipe")
     # mpy will reformat fs on reboot
     reboot()
 

@@ -275,12 +275,28 @@ class QRHost(Host):
         res = self.query(self._build_cmd_m3y(command))
         return self._parse_response_m3y(res)
 
+    def _crc16_ccitt(self, data: bytes):
+        """CRC-CCITT used by the GM65 serial protocol (poly 0x1021, init 0)."""
+        crc = 0
+        for byte in data:
+            crc ^= byte << 8
+            for _ in range(8):
+                if crc & 0x8000:
+                    crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+                else:
+                    crc = (crc << 1) & 0xFFFF
+        return crc
+
     def _get_setting_once(self, addr: bytes):
         # only for 1 byte settings
         res = self.query(HEADER + b"\x07\x01" + addr + b"\x01" + CRC_NO_CHECKSUM)
-        if res is None or len(res) != SUCCESS_LEN:
+        if (res is None or len(res) != SUCCESS_LEN or
+                res[:4] != b"\x02\x00\x00\x01"):
             return None
-        return res[-3]
+        expected_crc = (res[-2] << 8) | res[-1]
+        if self._crc16_ccitt(res[2:-2]) != expected_crc:
+            return None
+        return res[4]
 
     def get_setting(self, addr: bytes, retries=3, retry_delay_ms=RETRY_DELAY_MS>>1, invalid_values=None):
         for _ in range(retries):
@@ -617,13 +633,14 @@ class QRHost(Host):
                 self._set_baud(BAUD_RATE_9600)
 
             # The reset can succeed while its ACK is lost during the UART
-            # baud-rate change. Probe at the scanner's reset baud before
-            # declaring failure; otherwise restore the previous baudrate.
+            # baud-rate change. Verify the reset-specific default at 9600
+            # baud before declaring success.
             if not acknowledged:
                 time.sleep_ms(DELAY_AFTER_FACTORY_RESET)
-                # SERIAL_ADDR is already required by configure_gm65() and is
-                # supported on scanners where VERSION_ADDR was removed.
-                if self.get_setting(SERIAL_ADDR, retries=1) is not None:
+                # Continuous mode (bits 1:0 == 10) is the documented GM65
+                # factory default; configure_gm65 changes this to command mode.
+                reset_mode = self.get_setting(SETTINGS_ADDR, retries=1)
+                if reset_mode is not None and reset_mode & 0x03 == 0x02:
                     acknowledged = True
                 elif previous_baudrate != BAUD_RATE_9600:
                     self._set_baud(previous_baudrate)
