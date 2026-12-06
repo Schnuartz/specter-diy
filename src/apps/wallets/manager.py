@@ -96,7 +96,16 @@ class WalletManager(BaseApp):
         self.path = path
         self.wallets = self.load_wallets()
         if self.wallets is None or len(self.wallets) == 0:
-            w = self.create_default_wallet(path=self.path + "/0")
+            default_path = self.path + "/0"
+            if platform.is_qspi_path(default_path):
+                platform.ensure_qspi_space(1)
+            os.mkdir(default_path)
+            try:
+                w = self.create_default_wallet(path=default_path)
+            except Exception:
+                # Only this newly created directory is safe to remove.
+                platform.delete_recursively(default_path, include_self=True)
+                raise
             self.wallets = [w]
 
     def get_address(self, psbtout):
@@ -737,18 +746,15 @@ class WalletManager(BaseApp):
                 ]
             )
             return [self.load_wallet(self.path + ("/%d" % wid)) for wid in wallet_ids]
-        except:
-            return []
+        except Exception as e:
+            # Failure to read an existing wallet is not an empty wallet list.
+            # Creating wallet 0 on that assumption can overwrite valid data.
+            raise WalletError("Failed to load wallets: %s" % e)
 
     def load_wallet(self, path):
         """Loads a wallet with particular id"""
-        try:
-            # pass path and key for verification
-            return self.WalletClass.from_path(path, self.keystore)
-        except Exception as e:
-            # if we failed to load -> delete folder and throw an error
-            platform.delete_recursively(path, include_self=True)
-            raise e
+        # Never destroy a wallet on an I/O, decryption or metadata error.
+        return self.WalletClass.from_path(path, self.keystore)
 
     def create_default_wallet(self, path):
         """Creates default p2wpkh wallet with name `Default`"""
@@ -778,7 +784,6 @@ class WalletManager(BaseApp):
         return w
 
     def add_wallet(self, w):
-        self.wallets.append(w)
         wallet_ids = sorted(
             [
                 int(f[0])
@@ -789,8 +794,17 @@ class WalletManager(BaseApp):
         # get wallet id
         wid = (max(wallet_ids) + 1) if wallet_ids else 0
         newpath = self.path + ("/%d" % wid)
-        platform.maybe_mkdir(newpath)
-        w.save(self.keystore, path=newpath)
+        if platform.is_qspi_path(newpath):
+            platform.ensure_qspi_space(1)
+        os.mkdir(newpath)
+        try:
+            w.save(self.keystore, path=newpath)
+        except Exception:
+            # This directory was created by this operation and cannot contain
+            # an existing wallet. Do not retain a half-written new wallet.
+            platform.delete_recursively(newpath, include_self=True)
+            raise
+        self.wallets.append(w)
 
     def delete_wallet(self, w):
         if w not in self.wallets:

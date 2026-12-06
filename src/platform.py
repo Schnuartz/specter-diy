@@ -45,6 +45,19 @@ class CriticalErrorWipeImmediately(Exception):
 
 
 def maybe_mkdir(path):
+    # Check before allocating a directory or growing its parent on the shared
+    # internal-flash fallback. Existing directories need no new allocation.
+    if is_qspi_path(path):
+        try:
+            os.stat(path)
+            return
+        except OSError as e:
+            if not e.args or e.args[0] != 2:  # ENOENT
+                raise
+            ensure_qspi_space(1)
+        os.mkdir(path)
+        os.sync()
+        return
     try:
         os.mkdir(path)
     except:
@@ -117,13 +130,13 @@ class SDCard:
 
 def fpath(fname):
     """A small function to avoid % storage_root everywhere"""
-    # A normal F469 mounts QSPI at /qspi. The defect build omits that block
-    # device; only then use the limited persistent /flash/qspi fallback.
+    # Only the explicitly configured defective-board firmware may redirect
+    # QSPI. A mount failure on a normal build must remain visible.
     if not simulator and (fname == "/qspi" or fname.startswith("/qspi/")):
-        try:
-            os.stat("/qspi")
-        except:
+        if getattr(pyb, "f469_qspi_disabled", 0):
             fname = "/flash/qspi" + fname[5:]
+        else:
+            os.stat("/qspi")
     return "%s%s" % (config.storage_root, fname)
 
 
@@ -137,14 +150,14 @@ def ensure_qspi_space(required_bytes):
     """Keep a reserved internal-flash area available for keystore writes."""
     if simulator or required_bytes <= 0:
         return
-    try:
-        stats = os.statvfs("/flash")
-        free_bytes = stats[0] * stats[3]
-        if free_bytes < FLASH_QSPI_RESERVE_BYTES + required_bytes:
-            raise OSError(28)  # ENOSPC
-    except AttributeError:
-        # Older ports without statvfs retain the existing filesystem behavior.
-        pass
+    stats = os.statvfs("/flash")
+    block_size = stats[0]
+    free_bytes = block_size * stats[3]
+    # Round up the file allocation and budget two additional filesystem
+    # blocks for a directory entry, parent growth and allocation metadata.
+    allocation = ((required_bytes + block_size - 1) // block_size + 2) * block_size
+    if free_bytes < FLASH_QSPI_RESERVE_BYTES + allocation:
+        raise OSError(28)  # ENOSPC
 
 
 if simulator:

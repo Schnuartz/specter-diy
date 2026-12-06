@@ -1,6 +1,7 @@
 from .core import KeyStore, KeyStoreError
 from platform import CriticalErrorWipeImmediately
 import platform
+import os
 from rng import get_random_bytes
 import hmac
 from embit import ec, bip39, bip32
@@ -87,6 +88,39 @@ class RAMKeyStore(KeyStore):
         flag = sig[64]
         return ec.Signature(sig[:64]), flag
 
+    @staticmethod
+    def _fallback_exists(path):
+        try:
+            os.stat(path)
+            return True
+        except OSError as e:
+            if e.args and e.args[0] == 2:  # ENOENT
+                return False
+            raise
+
+    @staticmethod
+    def _fallback_sync():
+        # Unlike platform.sync(), errors must not be hidden during replacement.
+        if not platform.simulator:
+            os.sync()
+
+    def _fallback_recover(self, path, key):
+        backup = path + ".bak"
+        if not self._fallback_exists(backup):
+            return
+        if self._fallback_exists(path):
+            # Never discard the backup until the current file authenticates.
+            with open(path, "rb") as f:
+                aead_decrypt(f.read(), key)
+            self._fallback_sync()
+            os.remove(backup)
+        else:
+            # The old file was moved aside before a failed replacement.
+            with open(backup, "rb") as f:
+                aead_decrypt(f.read(), key)
+            os.rename(backup, path)
+        self._fallback_sync()
+
     def save_aead(self, path, adata=b"", plaintext=b"", key=None):
         """Encrypts and saves plaintext and associated data to file"""
         if key is None:
@@ -95,7 +129,27 @@ class RAMKeyStore(KeyStore):
             raise KeyStoreError("Pass the key please")
         d = aead_encrypt(key, adata, plaintext)
         if platform.is_qspi_path(path):
+            self._fallback_recover(path, key)
+            temporary = path + ".tmp"
+            backup = path + ".bak"
+            if self._fallback_exists(temporary):
+                os.remove(temporary)
             platform.ensure_qspi_space(len(d))
+            with open(temporary, "wb") as f:
+                if f.write(d) != len(d):
+                    raise OSError(28)  # ENOSPC / short FAT write
+            self._fallback_sync()
+            if self._fallback_exists(path):
+                os.rename(path, backup)
+                self._fallback_sync()
+            # The destination is absent: FAT's rename-over-existing deletes the
+            # old file first, so it must never be used for replacement.
+            os.rename(temporary, path)
+            self._fallback_sync()
+            if self._fallback_exists(backup):
+                os.remove(backup)
+                self._fallback_sync()
+            return
         with open(path, "wb") as f:
             f.write(d)
         platform.sync()
@@ -109,6 +163,10 @@ class RAMKeyStore(KeyStore):
             key = self.idkey
         if key is None:
             raise KeyStoreError("Pass the key please")
+        if platform.is_qspi_path(path) and not self._fallback_exists(path):
+            backup = path + ".bak"
+            if self._fallback_exists(backup):
+                path = backup
         with open(path, "rb") as f:
             data = f.read()
         return aead_decrypt(data, key)

@@ -5,6 +5,7 @@ This app allows to set a label for the device.
 from app import BaseApp, AppError
 from gui.screens import Prompt
 from io import BytesIO
+import platform
 
 # Should be called App if you use a single file
 
@@ -56,7 +57,9 @@ class App(BaseApp):
 
     def set_label(self, label):
         try:
+            if platform.is_qspi_path(self.path):
+                platform.ensure_qspi_space(len(label.encode()))
             with open(self.path + "/label", "w") as f:
                 f.write(label)
         except Exception:
-            return AppError("Failed to save new label")
+            raise AppError("Failed to save new label")

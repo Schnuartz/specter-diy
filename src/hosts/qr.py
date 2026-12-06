@@ -2,6 +2,7 @@ from .core import Host, HostError
 import pyb
 import time
 import asyncio
+import platform
 from platform import simulator, config, delete_recursively, file_exists, sync
 import gc
 import lvgl as lv
@@ -573,6 +574,8 @@ class QRHost(Host):
         if not self._initial_reset_marker:
             return
         try:
+            if platform.is_qspi_path(self._initial_reset_marker):
+                platform.ensure_qspi_space(1)
             with open(self._initial_reset_marker, "wb") as f:
                 f.write(b"1")
             sync()
