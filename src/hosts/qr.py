@@ -129,6 +129,14 @@ class QRHost(Host):
 
     # time to wait after init
     RECOVERY_TIME = 30
+    DEFAULT_SETTINGS = {
+        "enabled": True,
+        "aim": True,
+        "light": False,
+        "sound": True,
+        # Whether the RAW compatibility fix was persisted on the scanner.
+        "raw_fix_applied": False,
+    }
 
     button = "Scan QR code"
     settings_button = "QR scanner"
@@ -141,17 +149,6 @@ class QRHost(Host):
 
     def __init__(self, path, trigger=None, uart="YA", baudrate=BAUD_RATE_9600):
         super().__init__(path)
-
-        # default settings, extend it with more settings if applicable
-        self.settings = {
-            "enabled": True,
-            "aim": True,
-            "light": False,
-            "sound": True,
-            # internal flag that indicates whether RAW compatibility fix
-            # has been applied and persisted on the scanner
-            "raw_fix_applied": False,
-        }
 
         self._initial_reset_marker = None
         self._boot_reset_pending = False
@@ -683,7 +680,7 @@ class QRHost(Host):
         controls = [{
             "label": "Enable QR scanner",
             "hint": "Enable or disable QR scanner and remove corresponding button from the main menu",
-            "value": self.settings.get("enabled", True)
+            "value": self.is_enabled
         }, {
             "label": "Sound",
             "hint": "To beep or not to beep?",

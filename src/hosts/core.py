@@ -20,6 +20,7 @@ class Host:
 
     # time to wait after init
     RECOVERY_TIME = 1
+    DEFAULT_SETTINGS = {"enabled": True}
     # store device settings here with unique filename
     # common for all hosts
     SETTINGS_DIR = None
@@ -40,12 +41,13 @@ class Host:
             maybe_mkdir(self.SETTINGS_DIR)
         # set manager
         self.manager = None
+        self._task = None
         # check this flag in update function
         # if disabled - throw all incoming data
         self.enabled = False
         self.initialized = False
         # default settings, extend it with more settings if applicable
-        self.settings = { "enabled": True }
+        self.settings = dict(self.DEFAULT_SETTINGS)
         # if host can be triggered by the user
         # this is monitored by the manager
         # self.in_progress = False
@@ -63,13 +65,14 @@ class Host:
 
     @property
     def is_enabled(self):
-        return self.settings.get("enabled", True)
+        return self.settings.get("enabled", self.DEFAULT_SETTINGS["enabled"]) is True
 
     @property
     def settings_fname(self):
         return self.SETTINGS_DIR + "/" + type(self).__name__ + ".settings"
 
     def load_settings(self, keystore):
+        self.settings = dict(self.DEFAULT_SETTINGS)
         try:
             os.stat(self.settings_fname)
         except OSError as e:
@@ -92,10 +95,10 @@ class Host:
             settings = json.loads(adata.decode())
             if not isinstance(settings, dict):
                 raise ValueError("settings must be an object")
-            if ("enabled" in settings and
-                    not isinstance(settings["enabled"], bool)):
-                raise ValueError("enabled setting must be a boolean")
-            self.settings = settings
+            for name in self.DEFAULT_SETTINGS:
+                if name in settings and not isinstance(settings[name], bool):
+                    raise ValueError("%s setting must be a boolean" % name)
+            self.settings.update(settings)
         except Exception as e:
             # Do not let corrupt or unauthenticated settings restore the
             # host to its enabled-by-default state.
@@ -125,7 +128,13 @@ class Host:
 
     def start(self, manager, rate: int = 10):
         self.manager = manager
-        asyncio.create_task(self.update_loop(rate))
+        self._task = asyncio.create_task(self.update_loop(rate))
+
+    def stop(self):
+        self.enabled = False
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
 
     async def update(self):
         """

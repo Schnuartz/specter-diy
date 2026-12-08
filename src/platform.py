@@ -2,7 +2,6 @@
 import sys
 import os
 import pyb
-import gc
 
 simulator = (sys.platform in ["linux", "darwin"])
 FLASH_QSPI_RESERVE_BYTES = 16 * 1024
@@ -146,8 +145,13 @@ def is_qspi_path(path):
             (path == "/flash/qspi" or path.startswith("/flash/qspi/")))
 
 
+def is_app_storage_path(path):
+    qspi = fpath("/qspi") if simulator else "/qspi"
+    return is_qspi_path(path) or path == qspi or path.startswith(qspi + "/")
+
+
 def ensure_qspi_space(required_bytes):
-    """Keep a reserved internal-flash area available for keystore writes."""
+    """Budget space for keystore writes on the shared FAT volume."""
     if simulator or required_bytes <= 0:
         return
     stats = os.statvfs("/flash")
@@ -401,71 +405,14 @@ def reboot():
 
 
 def wipe():
-    """
-    Blocks map in disco board
-    0: MBR
-    1   - 255:   reserved
-    256 - 447:   internal flash
-    448 - 33215: QSPI
-    """
-    qspi_mounted = False
     if not simulator:
-        try:
-            os.stat("/qspi")
-            qspi_mounted = True
-        except:
-            pass
-    # delete files normally in simulator
-    try:
-        delete_recursively(fpath("/flash"))
-        delete_recursively(fpath("/qspi"))
-    except:
-        pass
-    # on real hardware overwrite flash with random data
-    if not simulator:
-        os.umount("/flash")
-        if qspi_mounted:
-            os.umount("/qspi")
-        f = pyb.Flash()
-        block_size = f.ioctl(5, None)
-        block_count = f.ioctl(4, None)
-        if block_size <= 0 or block_count < 448:
-            raise OSError("Flash block map is invalid; wipe aborted")
+        # The firmware commits the wipe request before it resets and clears
+        # storage during boot, before mounting any filesystem.
+        pyb.specter_wipe()
+        raise RuntimeError("Factory reset did not restart the device")
 
-        # Internal flash occupies blocks 256-447. The block count is reported
-        # by pyb.Flash and includes QSPI only when that device is enabled.
-        qspi_disabled = bool(getattr(pyb, "f469_qspi_disabled", 0))
-        wipe_ranges = [(256, 448)]
-        if not qspi_disabled:
-            if block_count <= 448:
-                raise OSError("QSPI is enabled but is missing from the flash map")
-            wipe_ranges.append((448, block_count))
-        else:
-            print("Warning: QSPI is disabled; only internal flash can be wiped.")
-
-        for first_block, end_block in wipe_ranges:
-            block = first_block
-            while block < end_block:
-                blocks = min(8, end_block - block)
-                data = os.urandom(blocks * block_size)
-                if f.writeblocks(block, data) != 0:
-                    raise OSError("Failed to overwrite flash block %d" % block)
-                # The regular block read may return the dirty writeback cache.
-                # Flush first, then verify using the driver path that bypasses it.
-                if f.ioctl(3, None) != 0:
-                    raise OSError("Failed to flush flash blocks %d-%d" % (block, block + blocks - 1))
-                verify = bytearray(len(data))
-                if (not hasattr(f, "readblocks_persistent") or
-                        f.readblocks_persistent(block, verify) != 0 or verify != data):
-                    raise OSError("Flash wipe verification failed at block %d" % block)
-                block += blocks
-                del data
-                del verify
-                gc.collect()
-
-        if f.ioctl(3, None) != 0:
-            raise OSError("Failed to flush flash after wipe")
-    # mpy will reformat fs on reboot
+    for path in ("/flash", "/qspi"):
+        delete_recursively(fpath(path))
     reboot()
 
 

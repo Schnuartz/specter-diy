@@ -89,7 +89,7 @@ class RAMKeyStore(KeyStore):
         return ec.Signature(sig[:64]), flag
 
     @staticmethod
-    def _fallback_exists(path):
+    def _aead_file_exists(path):
         try:
             os.stat(path)
             return True
@@ -98,27 +98,22 @@ class RAMKeyStore(KeyStore):
                 return False
             raise
 
-    @staticmethod
-    def _fallback_sync():
-        # Replacement barriers must propagate storage flush failures.
-        platform.sync()
-
-    def _fallback_recover(self, path, key):
+    def _recover_aead_replacement(self, path, key):
         backup = path + ".bak"
-        if not self._fallback_exists(backup):
+        if not self._aead_file_exists(backup):
             return
-        if self._fallback_exists(path):
+        if self._aead_file_exists(path):
             # Never discard the backup until the current file authenticates.
             with open(path, "rb") as f:
                 aead_decrypt(f.read(), key)
-            self._fallback_sync()
+            platform.sync()
             os.remove(backup)
         else:
             # The old file was moved aside before a failed replacement.
             with open(backup, "rb") as f:
                 aead_decrypt(f.read(), key)
             os.rename(backup, path)
-        self._fallback_sync()
+        platform.sync()
 
     def save_aead(self, path, adata=b"", plaintext=b"", key=None):
         """Encrypts and saves plaintext and associated data to file"""
@@ -127,30 +122,32 @@ class RAMKeyStore(KeyStore):
         if key is None:
             raise KeyStoreError("Pass the key please")
         d = aead_encrypt(key, adata, plaintext)
-        if platform.is_qspi_path(path):
-            self._fallback_recover(path, key)
+        if platform.is_app_storage_path(path):
+            self._recover_aead_replacement(path, key)
             temporary = path + ".tmp"
             backup = path + ".bak"
-            if self._fallback_exists(temporary):
+            if self._aead_file_exists(temporary):
                 os.remove(temporary)
-            platform.ensure_qspi_space(len(d))
+            if platform.is_qspi_path(path):
+                platform.ensure_qspi_space(len(d))
             with open(temporary, "wb") as f:
                 if f.write(d) != len(d):
                     raise OSError(28)  # ENOSPC / short FAT write
-            self._fallback_sync()
-            if self._fallback_exists(path):
+            platform.sync()
+            if self._aead_file_exists(path):
                 os.rename(path, backup)
-                self._fallback_sync()
+                platform.sync()
             # The destination is absent: FAT's rename-over-existing deletes the
             # old file first, so it must never be used for replacement.
             os.rename(temporary, path)
-            self._fallback_sync()
-            if self._fallback_exists(backup):
+            platform.sync()
+            if self._aead_file_exists(backup):
                 os.remove(backup)
-                self._fallback_sync()
+                platform.sync()
             return
         with open(path, "wb") as f:
-            f.write(d)
+            if f.write(d) != len(d):
+                raise OSError(28)  # ENOSPC / short FAT write
         platform.sync()
 
     def load_aead(self, path, key=None):
@@ -162,9 +159,9 @@ class RAMKeyStore(KeyStore):
             key = self.idkey
         if key is None:
             raise KeyStoreError("Pass the key please")
-        if platform.is_qspi_path(path) and not self._fallback_exists(path):
+        if platform.is_app_storage_path(path) and not self._aead_file_exists(path):
             backup = path + ".bak"
-            if self._fallback_exists(backup):
+            if self._aead_file_exists(backup):
                 path = backup
         with open(path, "rb") as f:
             data = f.read()
@@ -182,9 +179,16 @@ class RAMKeyStore(KeyStore):
             return key.key == self.root.to_public()
         return key.key == self.root.derive(key.derivation).to_public()
 
-    def wipe(self, path):
-        """Delete everything in path"""
-        platform.delete_recursively(path)
+    def clear_secrets(self):
+        # Drop live references. The device resets before clearing flash.
+        self.mnemonic = None
+        self.root = None
+        self.fingerprint = None
+        self.slip77_key = None
+        self.idkey = None
+        self.secret = None
+        self.enc_secret = None
+        self._userkey = None
 
     def load_secret(self, path):
         """Try to load a secret from file,

@@ -67,74 +67,32 @@ class StorageFallbackTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 platform.ensure_qspi_space(1)
 
-    def test_flash_wipe_requires_flushed_persistent_readback(self):
-        class FakeFlash:
-            instance = None
+    def test_hardware_wipe_only_calls_the_firmware_reset(self):
+        with patch.object(platform, "simulator", False), \
+             patch.object(platform.pyb, "specter_wipe", create=True) as request, \
+             patch.object(platform, "delete_recursively") as delete:
+            with self.assertRaises(RuntimeError):
+                platform.wipe()
+            request.assert_called_once_with()
+            delete.assert_not_called()
 
-            def __init__(self):
-                self.pending = {}
-                self.persisted = {}
-                self.raw_reads = 0
-                self.flushes = 0
-                FakeFlash.instance = self
+    def test_regular_qspi_aead_replacement_recovers_without_reserving_internal_flash(self):
+        clear_testdir()
+        try:
+            ks = get_keystore()
+            with patch.object(platform, "fpath", return_value="testdir/qspi"), \
+                 patch.object(platform, "ensure_qspi_space") as reserve:
+                os.mkdir("testdir/qspi")
+                path = "testdir/qspi/state"
+                ks.save_aead(path, plaintext=b"old")
+                os.rename(path, path + ".bak")
+                self.assertEqual(ks.load_aead(path)[1], b"old")
+                ks.save_aead(path, plaintext=b"new")
+                self.assertEqual(ks.load_aead(path)[1], b"new")
+                reserve.assert_not_called()
+        finally:
+            clear_testdir()
 
-            def ioctl(self, command, _arg):
-                if command == 4:
-                    return 448
-                if command == 5:
-                    return 512
-                if command == 3:
-                    self.flushes += 1
-                    if failure == "flush" or (failure == "final_flush" and self.flushes > 1):
-                        return -5
-                    self.persisted.update(self.pending)
-                    self.pending.clear()
-                    return 0
-                return 0
-
-            def writeblocks(self, block, data):
-                for offset in range(0, len(data), 512):
-                    self.pending[block + offset // 512] = bytes(data[offset:offset + 512])
-                return 0
-
-            def readblocks(self, _block, _data):
-                raise AssertionError("wipe verification must bypass the writeback cache")
-
-            def readblocks_persistent(self, block, data):
-                self.raw_reads += 1
-                if failure == "read":
-                    return -5
-                for offset in range(0, len(data), 512):
-                    value = self.persisted.get(block + offset // 512, bytes(512))
-                    data[offset:offset + 512] = value
-                if failure == "mismatch" and self.raw_reads == 1:
-                    data[0] ^= 1
-                return 0
-
-        for failure in ("success", "flush", "final_flush", "read", "mismatch"):
-            with self.subTest(failure=failure):
-                FakeFlash.instance = None
-                with patch.object(platform, "simulator", False), \
-                     patch.object(platform, "delete_recursively"), \
-                     patch.object(platform.os, "umount", create=True), \
-                     patch.object(platform.pyb, "Flash", FakeFlash, create=True), \
-                     patch.object(platform.pyb, "f469_qspi_disabled", 1, create=True), \
-                     patch.object(platform, "reboot") as reboot:
-                    if failure == "success":
-                        platform.wipe()
-                        self.assertTrue(reboot.called)
-                        self.assertGreater(FakeFlash.instance.raw_reads, 0)
-                        self.assertGreater(FakeFlash.instance.flushes, 0)
-                    else:
-                        with self.assertRaises(OSError):
-                            platform.wipe()
-                        reboot.assert_not_called()
-                        if failure == "flush":
-                            self.assertEqual(FakeFlash.instance.raw_reads, 0)
-                        if failure == "final_flush":
-                            self.assertGreater(FakeFlash.instance.raw_reads, 0)
-                if failure == "read":
-                    self.assertEqual(FakeFlash.instance.raw_reads, 1)
     def test_corrupt_wallet_does_not_block_or_get_deleted_with_healthy_wallet(self):
         clear_testdir()
         try:
@@ -324,7 +282,7 @@ class StorageFallbackTest(unittest.TestCase):
                         if failure == "remove" and target == path + ".bak":
                             raise OSError(5)
                         return real_remove(target)
-                    with patch.object(ks, "_fallback_sync", side_effect=injected_sync), \
+                    with patch.object(platform, "sync", side_effect=injected_sync), \
                          patch.object(os, "rename", side_effect=injected_rename), \
                          patch.object(os, "remove", side_effect=injected_remove):
                         with self.assertRaises(OSError, msg=failure):

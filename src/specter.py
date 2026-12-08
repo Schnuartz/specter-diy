@@ -58,6 +58,7 @@ class Specter:
         self.current_menu = self.initmenu
         self.dev = False
         self.apps = apps
+        self._wiping = False
 
     def _firmware_note(self, include_details=False):
         primary_note = "Firmware version %s" % get_version()
@@ -128,18 +129,14 @@ class Specter:
         Handle exception, show proper error message
         and return next function to call and await
         """
+        if self._wiping:
+            return None
         self.gui.hide_loader()
         try:
             raise exception
-        except CriticalErrorWipeImmediately as e:
-            # show error
-            await self.gui.error(
-                "Critical error, the device will be wiped.\n\n%s" % e,
-                button_text="Wipe Specter Device",
-            )
-            self.gui.show_loader(title="Wiping the device...")
-            # wipe everything and reboot
-            self.wipe()
+        except CriticalErrorWipeImmediately:
+            await self.wipe()
+            return None
         # catch an expected error
         except BaseError as e:
             # show error
@@ -202,11 +199,15 @@ class Specter:
             await self.unlock()
         except Exception as e:
             next_fn = await self.handle_exception(e, self.setup)
-            await next_fn()
+            if next_fn is not None:
+                await next_fn()
+            return
 
         await self.main()
 
     async def host_exception_handler(self, e):
+        if self._wiping:
+            return
         try:
             raise e
         except HostError as ex:
@@ -231,6 +232,8 @@ class Specter:
 
             except Exception as e:
                 next_fn = await self.handle_exception(e, self.setup)
+                if next_fn is None:
+                    return
                 await next_fn()
 
     def init_apps(self):
@@ -645,7 +648,7 @@ class Specter:
                     "Wipe the device?",
                     wipe_note + "\n\nAre you sure?",
                 ):
-                    self.wipe()
+                    await self.wipe()
                 return
             elif menuitem == 777:
                 await self.keystore.change_pin()
@@ -663,10 +666,36 @@ class Specter:
     def fingerprint(self):
         return self.keystore.fingerprint
 
-    def wipe(self):
-        # TODO: wipe the smartcard as well?
-        # platform.wipe
-        wipe()
+    async def wipe(self):
+        self._wiping = True
+        for host in self.hosts:
+            host.stop()
+        # USB must be physically disconnected even if a host command was active.
+        try:
+            platform.disable_usb()
+        except Exception as e:
+            print("Could not disable USB:", e)
+        if self.keystore is not None:
+            try:
+                self.keystore.lock()
+            except Exception as e:
+                print("Could not lock keystore:", e)
+            try:
+                self.keystore.clear_secrets()
+            except Exception as e:
+                print("Could not clear keystore references:", e)
+        self.keystore = None
+        self.apps = []
+        try:
+            wipe()
+        except Exception as e:
+            # Hardware normally resets or stops in the boot recovery path.
+            # Keep unexpected errors out of the application's retry paths.
+            print("Factory reset stopped:", e)
+            self.gui.hide_loader()
+            await self.gui.error("Factory reset stopped. Restart to retry.")
+            while True:
+                await asyncio.sleep_ms(1000)
 
     async def lock(self):
         # lock the keystore
@@ -723,6 +752,8 @@ class Specter:
         This method is called whenever we got data from the host.
         It tries to find a proper app and pass the stream with data to it.
         """
+        if self._wiping:
+            raise HostError("Factory reset in progress")
         self.gui.show_loader(title="Processing host data...")
         res = None
         if show_fn is None:

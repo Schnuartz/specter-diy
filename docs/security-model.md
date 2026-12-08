@@ -175,8 +175,15 @@ Brute-force protection is enforced on the device:
   cannot be brute-forced offline from flash contents alone.
 - The PIN state file is authenticated; tampering with it triggers a wipe
   as well.
-- The wipe erases the internal flash of the MCU — it does **not** erase
-  the smartcard. The card relies on its own attempt counter and bricks
+- Factory reset records its intent in a reserved MCU flash sector and restarts.
+  Startup verifies the storage overwrite and recreates the filesystems before
+  it clears the marker. If storage recovery stops, the red LED stays lit.
+  A valid marker retries the wipe on the next power cycle in the same QSPI
+  mode. An incomplete marker keeps the device locked until a hardware
+  filesystem reset is requested with the same storage policy.
+- The wipe overwrites the internal flash filesystem and the enabled QSPI
+  filesystem. The smartcard is unaffected and relies on its own attempt counter.
+  It bricks
   itself when exhausted. Note that if the card holds the secret in
   encrypted form, wiping the device makes the card's data permanently
   inaccessible anyway, because the card-encryption key is derived from

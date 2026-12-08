@@ -61,17 +61,21 @@ requires re-encrypting this one key.
 
 ## QSPI Flash (`/qspi`)
 
-Normal release builds use the physical QSPI device. Only a build explicitly
-selected with `F469_DISABLE_QSPI=1` stores the logical `/qspi` namespace in
-`/flash/qspi`; `build_firmware.sh` places its output in
-`release/defective-qspi`. This fallback does not migrate or erase data on the
-physical device. Export or migrate data before switching policies.
+Production builds use the physical QSPI device. For testing on a board with
+defective QSPI, opt in with `F469_DISABLE_QSPI=1`.
+`build_firmware.sh` puts these experimental images in `release/defective-qspi`.
+Export or migrate data from the physical device before switching policies.
+The experimental firmware leaves that device untouched.
 
-The fallback has much less capacity than QSPI. Application writes check for a
-16 KiB flash margin and allowance for filesystem allocation, but this is a
-best-effort check on a shared filesystem, not a separate partition or a
-guaranteed reserve against every filesystem or power failure. The SDRAM
-ramdisk remains volatile temporary storage only.
+Application writes in the fallback share the internal FAT filesystem with the
+keystore. The 16 KiB margin only budgets free space. Both types of data are
+exposed to the same filesystem failures and flash erase interruptions.
+The SDRAM ramdisk is volatile temporary storage.
+
+Encrypted files on both application-storage paths use a synced temporary
+file and retain the authenticated previous file until replacement. This
+covers interrupted file replacements while the filesystem remains readable.
+The factory-reset log is stored separately from both filesystems.
 
 ### Wallet Data
 

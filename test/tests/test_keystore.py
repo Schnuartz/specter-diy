@@ -50,10 +50,10 @@ class FlashKeyStoreTest(TestCase):
         # check it raises
         with self.assertRaises(platform.CriticalErrorWipeImmediately):
             init_keystore(ks)
-        # files are deleted
+        # Only the firmware's persistent reset path may erase these files.
         files = [f[0] for f in os.ilistdir(TEST_DIR)]
-        self.assertFalse("secret" in files)
-        self.assertFalse("pin" in files)
+        self.assertTrue("secret" in files)
+        self.assertTrue("pin" in files)
 
     def test_pin_verification(self):
         """Correct PIN unlocks, incorrect PIN is rejected (L6 constant-time comparison)"""
@@ -103,7 +103,7 @@ class FlashKeyStoreTest(TestCase):
         # check it raises
         with self.assertRaises(platform.CriticalErrorWipeImmediately):
             init_keystore(ks)
-        # files are deleted
+        # Only the firmware's persistent reset path may erase these files.
         files = [f[0] for f in os.ilistdir(TEST_DIR)]
-        self.assertFalse("secret" in files)
-        self.assertFalse("pin" in files)
+        self.assertTrue("secret" in files)
+        self.assertTrue("pin" in files)

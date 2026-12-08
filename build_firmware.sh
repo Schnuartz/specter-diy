@@ -6,7 +6,8 @@ ENDCOLOR="\e[0m"
 F469_DISABLE_QSPI="${F469_DISABLE_QSPI:-0}"
 case "$F469_DISABLE_QSPI" in
   0) RELEASE_DIR="release" ;;
-  1) RELEASE_DIR="release/defective-qspi" ;;
+  1) RELEASE_DIR="release/defective-qspi"
+     echo "Building experimental firmware for boards with defective QSPI." >&2 ;;
   *) echo "F469_DISABLE_QSPI must be 0 or 1" >&2; exit 1 ;;
 esac
 
