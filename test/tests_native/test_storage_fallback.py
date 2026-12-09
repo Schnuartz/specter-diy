@@ -43,6 +43,26 @@ class StorageFallbackTest(unittest.TestCase):
                     self.assertEqual((root / "make.log").read_text(), make_log)
             self.assertTrue((root / "release/defective-qspi/disco-nobootloader.bin").exists())
 
+    @unittest.skipUnless(shutil.which("bash"), "bash required")
+    def test_assemble_rejects_hex_replaced_after_recording_the_mode(self):
+        script = Path(__file__).resolve().parents[2] / "build_firmware.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin/specter-diy.hex").write_text("replaced image")
+            (root / "bin/f469-qspi-mode").write_text("0\nold digest\n")
+            for component in ("startup", "bootloader"):
+                path = root / "bootloader/build/stm32f469disco" / component / "release"
+                path.mkdir(parents=True)
+                (path / (component + ".hex")).touch()
+            env = dict(os.environ, F469_DISABLE_QSPI="0")
+            result = subprocess.run(
+                ["bash", str(script), "assemble"], cwd=tmp, env=env,
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match the recorded QSPI build", result.stderr)
+
     def test_only_explicit_disabled_build_redirects_qspi(self):
         with patch.object(platform, "simulator", False), \
              patch.object(platform.pyb, "f469_qspi_disabled", 1, create=True), \

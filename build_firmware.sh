@@ -33,6 +33,11 @@ if [ "$F469_DISABLE_QSPI" = 1 ]; then
   done
 fi
 
+firmware_build_record() {
+  printf '%s\n' "$F469_DISABLE_QSPI"
+  sha256sum ./bin/specter-diy.hex
+}
+
 run_main() {
   echo -e "${INFO}
 ══════════════════════ Building main firmware ═════════════════════════════
@@ -44,7 +49,7 @@ ${ENDCOLOR}"
   rm -f ./bin/f469-qspi-mode
   make clean
   make disco USE_DBOOT=1 F469_DISABLE_QSPI="$F469_DISABLE_QSPI"
-  printf '%s\n' "$F469_DISABLE_QSPI" > ./bin/f469-qspi-mode
+  firmware_build_record > ./bin/f469-qspi-mode
 }
 
 run_bootloader() {
@@ -84,8 +89,9 @@ ${ENDCOLOR}"
   fi
   # ---------------------------
 
-  if [ ! -f ./bin/f469-qspi-mode ] || [ "$(cat ./bin/f469-qspi-mode)" != "$F469_DISABLE_QSPI" ]; then
-    echo "Firmware QSPI mode is unknown or differs from this build; run main with the same F469_DISABLE_QSPI value first." >&2
+  if [ ! -f ./bin/f469-qspi-mode ] ||
+     [ "$(cat ./bin/f469-qspi-mode)" != "$(firmware_build_record)" ]; then
+    echo "Firmware does not match the recorded QSPI build; run main with the same F469_DISABLE_QSPI value first." >&2
     exit 1
   fi
 
