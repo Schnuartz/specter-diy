@@ -12,7 +12,7 @@ class FactoryResetTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         firmware = (root / "f469-disco/micropython/ports/stm32/factoryreset.c").read_text()
         firmware = firmware[firmware.index("MP_WEAK int factory_reset_make_files"):]
-        firmware = firmware[:firmware.index("#endif // MICROPY_HW_ENABLE_STORAGE")]
+        firmware = firmware[:firmware.index("#else // Generic STM32 factory reset")]
         firmware = firmware.replace(
             "extern const uint32_t _specter_wipe_start;", "static uint32_t marker[2];"
         ).replace("&_specter_wipe_start", "marker")
@@ -138,8 +138,11 @@ int main(void) {
     assert(formats == (MICROPY_HW_F469DISC_DISABLE_QSPI ? 1 : 2));
     fault = ERASE;
     assert(specter_wipe_finish() != 0 && specter_wipe_pending());
+    assert(!specter_take_completed_wipe());
     fault = OK;
     assert(specter_wipe_finish() == 0 && !specter_wipe_pending());
+    assert(specter_take_completed_wipe());
+    assert(!specter_take_completed_wipe());
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

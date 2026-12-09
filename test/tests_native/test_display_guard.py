@@ -60,3 +60,67 @@ int main(void) {
             path.write_text(harness)
             subprocess.run(["gcc", "-std=c99", "-Wall", "-Werror", str(path), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
+
+    @unittest.skipUnless(shutil.which("gcc"), "native C compiler required")
+    def test_flush_bounds_prevent_dma_outside_draw_buffer_or_screen(self):
+        root = Path(__file__).resolve().parents[2]
+        path = root / "f469-disco/usermods/udisplay_f469/lv_stm_hal/lv_stm_hal.c"
+        driver = path.read_text()
+        defines = "\n".join(line for line in driver.splitlines() if line.startswith("#define DRAW_BUFFER_"))
+        flush = c_function(driver, "static void tft_flush(lv_disp_drv_t *drv,")
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#define LV_HOR_RES_MAX 480
+#define LV_VER_RES_MAX 800
+#define LV_COLOR_DEPTH 32
+#define LCD_OK 0
+typedef uint32_t lv_color_t;
+typedef int lv_disp_drv_t;
+typedef struct { int16_t x1, y1, x2, y2; } lv_area_t;
+static int display_fault, frame_dirty, dma, ready, dma_result;
+static uint32_t back_fb;
+static int BSP_LCD_DrawBitmapRawTo(uint32_t fb, int x, int y, int w, int h, int color, const void *src) {
+    dma++;
+    return dma_result;
+}
+static void lv_disp_flush_ready(lv_disp_drv_t *drv) {
+    ready++;
+}
+''' + defines + "\n" + flush + r'''
+static void check(lv_area_t area, uintptr_t address, int valid) {
+    display_fault = frame_dirty = dma = ready = 0;
+    tft_flush(0, &area, (lv_color_t *)address);
+    assert(ready == 1 && dma == valid && frame_dirty == valid && display_fault == !valid);
+}
+int main(void) {
+    check((lv_area_t){0, 0, 479, 29}, DRAW_BUFFER_ADDR, 1);
+    check((lv_area_t){479, 799, 479, 799}, DRAW_BUFFER_ADDR + DRAW_BUFFER_BYTES - 4, 1);
+    check((lv_area_t){0, 0, 479, 29}, DRAW_BUFFER_ADDR + 4, 0);
+    check((lv_area_t){0, 0, 479, 30}, DRAW_BUFFER_ADDR, 0);
+    check((lv_area_t){0, 0, 480, 0}, DRAW_BUFFER_ADDR, 0);
+    check((lv_area_t){0, 800, 0, 800}, DRAW_BUFFER_ADDR, 0);
+    check((lv_area_t){-1, 0, 0, 0}, DRAW_BUFFER_ADDR, 0);
+    check((lv_area_t){1, 0, 0, 0}, DRAW_BUFFER_ADDR, 0);
+    check((lv_area_t){0, 0, 0, 0}, DRAW_BUFFER_ADDR - 4, 0);
+    check((lv_area_t){0, 0, 0, 0}, DRAW_BUFFER_ADDR + 1, 0);
+    check((lv_area_t){0, 0, 0, 0}, DRAW_BUFFER_ADDR + DRAW_BUFFER_BYTES, 0);
+
+    dma_result = 1;
+    display_fault = frame_dirty = dma = ready = 0;
+    lv_area_t area = {0, 0, 0, 0};
+    tft_flush(0, &area, (lv_color_t *)DRAW_BUFFER_ADDR);
+    assert(dma == 1 && ready == 1 && display_fault && !frame_dirty);
+    tft_flush(0, &area, (lv_color_t *)DRAW_BUFFER_ADDR);
+    assert(dma == 1 && ready == 2);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "flush.c"
+            binary = Path(tmp) / "flush"
+            source.write_text(harness)
+            subprocess.run(
+                ["gcc", "-std=c99", "-Wall", "-Werror", str(source), "-o", str(binary)],
+                check=True,
+            )
+            subprocess.run([str(binary)], check=True)

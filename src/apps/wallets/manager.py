@@ -81,9 +81,15 @@ class WalletManager(BaseApp):
         self.wallets = []
         self.wallet_load_errors = []
         self.wallet_ids_on_disk = False
+        self._commit_uncertain = False
+
+    def _require_wallet_storage(self):
+        if self._commit_uncertain:
+            raise WalletError("Wallet storage could not be verified. Restart before using wallets.")
 
     def init(self, keystore, network, *args, **kwargs):
         """Loads or creates default wallets for new keystore or network"""
+        self._require_wallet_storage()
         super().init(keystore, network, *args, **kwargs)
         self.keystore = keystore
         # add fingerprint dir
@@ -113,6 +119,7 @@ class WalletManager(BaseApp):
             return hexlify(psbtout.script_pubkey.data).decode()
 
     async def menu(self, show_screen):
+        self._require_wallet_storage()
         if self.wallet_load_errors:
             message = (
                 "Some wallets could not be loaded. Other wallets remain "
@@ -153,6 +160,7 @@ class WalletManager(BaseApp):
                 )
                 name = await show_screen(scr)
                 if name is not None and name != w.name and name != "":
+                    self._require_wallet_storage()
                     w.name = name
                     w.save(self.keystore)
             return True
@@ -215,6 +223,7 @@ class WalletManager(BaseApp):
         return None, None
 
     async def process_host_command(self, stream, show_screen):
+        self._require_wallet_storage()
         platform.delete_recursively(self.tempdir)
         cmd, stream = self.parse_stream(stream)
         if cmd == SIGN_PSBT:
@@ -736,6 +745,7 @@ class WalletManager(BaseApp):
 
     def load_wallets(self):
         """Loads all wallets from path"""
+        self._require_wallet_storage()
         try:
             platform.maybe_mkdir(self.path)
             self.wallet_load_errors = []
@@ -745,7 +755,12 @@ class WalletManager(BaseApp):
                 if (entry[1] == 0x4000 and
                         entry[0].startswith(".pending-wallet-")):
                     pending_path = self.path + "/" + entry[0]
+                    wallet_id = entry[0][len(".pending-wallet-"):]
                     try:
+                        # FAT can install the new directory entry before
+                        # removing the old one. They may share the same data.
+                        if not wallet_id.isdigit() or self._path_exists(self.path + "/" + wallet_id):
+                            continue
                         platform.delete_recursively(pending_path, include_self=True)
                         os.sync()
                     except Exception as e:
@@ -802,6 +817,7 @@ class WalletManager(BaseApp):
 
     def _save_wallet_transactionally(self, wallet, final_path):
         """Persist a complete wallet in staging before registering its path."""
+        self._require_wallet_storage()
         final_path = final_path.rstrip("/")
         wallet_id = final_path.rsplit("/", 1)[-1]
         staging_path = self.path + "/.pending-wallet-" + wallet_id
@@ -814,6 +830,7 @@ class WalletManager(BaseApp):
             platform.ensure_qspi_space(len(str(wallet.descriptor).encode()) + 512)
 
         os.mkdir(staging_path)
+        publishing_wallet = False
         try:
             wallet.save(self.keystore, path=staging_path)
             platform.sync()
@@ -829,12 +846,18 @@ class WalletManager(BaseApp):
 
             if self._path_exists(final_path):
                 raise WalletError("Wallet path already exists")
+            publishing_wallet = True
             os.rename(staging_path, final_path)
             platform.sync()
             wallet.path = final_path
             return wallet
-        except Exception:
-            # If rename already happened, preserve the complete final wallet.
+        except Exception as e:
+            if publishing_wallet:
+                # A failed FAT rename or sync can leave either path on disk.
+                # Preserve both paths for the next boot and stop using the
+                # in-memory list until it can be reloaded from storage.
+                self._commit_uncertain = True
+                raise WalletError("Wallet save could not be verified. Restart to reload wallets: %s" % e)
             try:
                 if self._path_exists(staging_path):
                     platform.delete_recursively(staging_path, include_self=True)
@@ -856,6 +879,7 @@ class WalletManager(BaseApp):
         return w
 
     def add_wallet(self, w):
+        self._require_wallet_storage()
         wallet_ids = sorted(
             [
                 int(f[0])
@@ -870,6 +894,7 @@ class WalletManager(BaseApp):
         self.wallets.append(w)
 
     def delete_wallet(self, w):
+        self._require_wallet_storage()
         if w not in self.wallets:
             raise WalletError("Wallet not found")
         self.wallets.pop(self.wallets.index(w))
@@ -1085,6 +1110,7 @@ class WalletManager(BaseApp):
                 warnings.append(warning)
 
     def sign_psbtview(self, psbtv, out_stream, wallets, sighash):
+        self._require_wallet_storage()
         for w in wallets:
             if w is None:
                 continue
@@ -1116,6 +1142,7 @@ class WalletManager(BaseApp):
 
     def wipe(self):
         """Deletes all wallets info"""
+        self._require_wallet_storage()
         self.wallets = []
         self.path = None
         platform.delete_recursively(self.root_path)

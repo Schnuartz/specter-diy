@@ -180,7 +180,9 @@ Brute-force protection is enforced on the device:
   it clears the marker. If storage recovery stops, the red LED stays lit.
   A valid marker retries the wipe on the next power cycle in the same QSPI
   mode. An incomplete marker keeps the device locked until a hardware
-  filesystem reset is requested with the same storage policy.
+  filesystem reset is requested with the same storage policy. On success
+  the first startup reports whether QSPI was included. About this device
+  identifies the experimental internal-flash-only mode.
 - The wipe overwrites the internal flash filesystem and the enabled QSPI
   filesystem. The smartcard is unaffected and relies on its own attempt counter.
   It bricks

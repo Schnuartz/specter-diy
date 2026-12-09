@@ -69,13 +69,20 @@ class HostSettingsRecoveryTest(unittest.TestCase):
 
 
 class QRFactoryResetRecoveryTest(unittest.TestCase):
-    def test_missing_ack_requires_confirmed_factory_default(self):
+    def test_missing_ack_requires_matching_factory_default_registers(self):
         class FakeScanner:
             scanner_model = qr.MODEL_GM65
             baudrate = qr.BAUD_RATE_115200
+            _gm65_matches_factory_defaults = qr.QRHost._gm65_matches_factory_defaults
+            _gm65_baud_matches = qr.QRHost._gm65_baud_matches
 
-            def __init__(self, mode):
-                self.mode = mode
+            def __init__(self):
+                self.values = {
+                    qr.SETTINGS_ADDR: 0x02,
+                    qr.SERIAL_ADDR: 0,
+                    qr.BAUD_RATE_ADDR: qr.GM65_DEFAULT_BAUD_REGS[0],
+                    qr.BAUD_RATE_HIGH_ADDR: qr.GM65_DEFAULT_BAUD_REGS[1],
+                }
 
             def query(self, data):
                 return None
@@ -83,21 +90,56 @@ class QRFactoryResetRecoveryTest(unittest.TestCase):
             def _set_baud(self, baudrate):
                 self.baudrate = baudrate
 
-            def get_setting(self, addr, **kwargs):
-                return self.mode
+            def get_setting(self, addr):
+                return self.values.get(addr)
 
         with patch.object(qr.time, "sleep_ms", lambda _delay: None, create=True):
-            verified = FakeScanner(0x02)
+            verified = FakeScanner()
             self.assertTrue(qr.QRHost._send_factory_reset(verified))
             self.assertEqual(verified.baudrate, qr.BAUD_RATE_9600)
 
-            wrong_mode = FakeScanner(0x01)
-            self.assertFalse(qr.QRHost._send_factory_reset(wrong_mode))
-            self.assertEqual(wrong_mode.baudrate, qr.BAUD_RATE_115200)
+            for addr, value in ((qr.SETTINGS_ADDR, 1), (qr.SERIAL_ADDR, 1),
+                                (qr.BAUD_RATE_ADDR, 0x1A), (qr.BAUD_RATE_HIGH_ADDR, None)):
+                with self.subTest(addr=addr):
+                    scanner = FakeScanner()
+                    scanner.values[addr] = value
+                    self.assertFalse(qr.QRHost._send_factory_reset(scanner))
+                    self.assertEqual(scanner.baudrate, qr.BAUD_RATE_115200)
 
-            unreadable_mode = FakeScanner(None)
-            self.assertFalse(qr.QRHost._send_factory_reset(unreadable_mode))
-            self.assertEqual(unreadable_mode.baudrate, qr.BAUD_RATE_115200)
+    def test_scanner_rejects_an_acknowledged_setting_that_was_not_applied(self):
+        class FakeScanner:
+            CMD_MODE = 0xD1
+            _gm65_baud_matches = qr.QRHost._gm65_baud_matches
+            manager = None
+
+            def __init__(self, ignored):
+                self.settings = {}
+                self.ignored = ignored
+                self.values = {qr.VERSION_ADDR: 0x86}
+
+            def get_setting(self, addr, **kwargs):
+                return self.values.get(addr, 0)
+
+            def set_setting(self, addr, value):
+                if addr != self.ignored:
+                    self.values[addr] = value
+                return True
+
+            def save_settings_on_scanner(self):
+                return True
+
+            def query(self, _data):
+                self.set_setting(qr.BAUD_RATE_ADDR, qr.BAUD_RATE[0])
+                self.set_setting(qr.BAUD_RATE_HIGH_ADDR, qr.BAUD_RATE[1])
+                return qr.SUCCESS
+
+            def _set_baud(self, _baudrate):
+                pass
+
+        for ignored in (qr.QR_ADDR, qr.BAUD_RATE_ADDR):
+            with self.subTest(ignored=ignored):
+                self.assertFalse(qr.QRHost.configure_gm65(FakeScanner(ignored)))
+        self.assertTrue(qr.QRHost.configure_gm65(FakeScanner(None)))
 
     def test_post_reset_configuration_failure_does_not_mark_reset_complete(self):
         class FakeScanner:

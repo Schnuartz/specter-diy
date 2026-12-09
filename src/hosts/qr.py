@@ -51,6 +51,8 @@ SETTINGS_ADDR = b"\x00\x00"
 """ After basic scanner configuration (9600 bps) uart is set to 115200 bps
 to support fast scanning of animated qrs """
 BAUD_RATE_ADDR = b"\x00\x2A"
+BAUD_RATE_HIGH_ADDR = b"\x00\x2B"
+GM65_DEFAULT_BAUD_REGS = b"\x39\x01"
 BAUD_RATE = b"\x1A\x00"  # 115200
 BAUD_RATE_9600 = 9600
 BAUD_RATE_57600 = 57600
@@ -402,12 +404,14 @@ class QRHost(Host):
         settings_changed = False
         raw_fix_applied = self.settings.get("raw_fix_applied", False)
 
-        # Set Serial Output Mode
+        # Set Serial Output Mode and verify the resulting register value.
         val = self.get_setting(SERIAL_ADDR)
         if val is None:
             return False
         if val & 0x3 != 0:
-            if not self.set_setting(SERIAL_ADDR, val & 0xFC):
+            serial_mode = val & 0xFC
+            if (not self.set_setting(SERIAL_ADDR, serial_mode) or
+                    self.get_setting(SERIAL_ADDR) != serial_mode):
                 return False
             save_required = True
 
@@ -426,7 +430,8 @@ class QRHost(Host):
             if val is None:
                 return False
             if val != set_val:
-                if not self.set_setting(addr, set_val):
+                if (not self.set_setting(addr, set_val) or
+                        self.get_setting(addr) != set_val):
                     return False
                 save_required = True
 
@@ -498,7 +503,20 @@ class QRHost(Host):
         if ret != SUCCESS:
             return False
         self._set_baud(BAUD_RATE_115200)
-        return True
+        return self._gm65_baud_matches(BAUD_RATE)
+
+    def _gm65_baud_matches(self, registers):
+        return (self.get_setting(BAUD_RATE_ADDR) == registers[0] and
+                self.get_setting(BAUD_RATE_HIGH_ADDR) == registers[1])
+
+    def _gm65_matches_factory_defaults(self):
+        # GM65-S manual: serial output and both baud/parity bytes (register
+        # table), plus continuous scanning mode.
+        mode = self.get_setting(SETTINGS_ADDR)
+        serial_mode = self.get_setting(SERIAL_ADDR)
+        return (mode is not None and mode & 0x03 == 0x02 and
+                serial_mode is not None and serial_mode & 0x03 == 0 and
+                self._gm65_baud_matches(GM65_DEFAULT_BAUD_REGS))
     
     def _set_baud(self, baudrate):
         self.uart.deinit()
@@ -629,22 +647,20 @@ class QRHost(Host):
             if self.baudrate != BAUD_RATE_9600:
                 self._set_baud(BAUD_RATE_9600)
 
-            # The reset can succeed while its ACK is lost during the UART
-            # baud-rate change. Verify the reset-specific default at 9600
-            # baud before declaring success.
-            if not acknowledged:
-                time.sleep_ms(DELAY_AFTER_FACTORY_RESET)
-                # Continuous mode (bits 1:0 == 10) is the documented GM65
-                # factory default; configure_gm65 changes this to command mode.
-                reset_mode = self.get_setting(SETTINGS_ADDR, retries=1)
-                if reset_mode is not None and reset_mode & 0x03 == 0x02:
-                    acknowledged = True
-                elif previous_baudrate != BAUD_RATE_9600:
-                    self._set_baud(previous_baudrate)
-            return acknowledged
+            if acknowledged:
+                return True
+            # A matching profile permits recovery after a lost ACK. The
+            # subsequent configuration must still be written and verified.
+            time.sleep_ms(DELAY_AFTER_FACTORY_RESET)
+            if self._gm65_matches_factory_defaults():
+                return True
+            if previous_baudrate != BAUD_RATE_9600:
+                self._set_baud(previous_baudrate)
+            return False
         return False
     
     def _pre_reset_scanner(self):
+        self.is_configured = False
         previous_settings = dict(self.settings)
         settings_snapshot = dict(previous_settings)
         settings_snapshot["raw_fix_applied"] = False

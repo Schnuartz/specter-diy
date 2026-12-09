@@ -132,7 +132,7 @@ def fpath(fname):
     # Only the explicitly configured defective-board firmware may redirect
     # QSPI. A mount failure on a normal build must remain visible.
     if not simulator and (fname == "/qspi" or fname.startswith("/qspi/")):
-        if getattr(pyb, "f469_qspi_disabled", 0):
+        if qspi_disabled():
             fname = "/flash/qspi" + fname[5:]
         else:
             os.stat("/qspi")
@@ -402,6 +402,15 @@ def reboot():
         sys.exit()
     else:
         pyb.hard_reset()
+
+
+def qspi_disabled():
+    return not simulator and bool(getattr(pyb, "f469_qspi_disabled", 0))
+
+
+def take_completed_wipe():
+    take = getattr(pyb, "specter_take_completed_wipe", None)
+    return not simulator and take is not None and take()
 
 
 def wipe():

@@ -65,7 +65,9 @@ Production builds use the physical QSPI device. For testing on a board with
 defective QSPI, opt in with `F469_DISABLE_QSPI=1`.
 `build_firmware.sh` puts these experimental images in `release/defective-qspi`.
 Export or migrate data from the physical device before switching policies.
-The experimental firmware leaves that device untouched.
+The experimental firmware leaves that device untouched. Use
+`nobootloader` or `main bootloader assemble` for unsigned experimental builds.
+The release script's signing and production release targets reject this mode.
 
 Application writes in the fallback share the internal FAT filesystem with the
 keystore. The 16 KiB margin only budgets free space. Both types of data are

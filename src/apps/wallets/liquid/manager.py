@@ -588,6 +588,7 @@ class LWalletManager(WalletManager):
         return self.assets_path + "/assets_" + self.network
 
     def save_assets(self):
+        self._require_wallet_storage()
         platform.maybe_mkdir(self.assets_path)
         assets = self.assets_json()
         self.keystore.save_aead(self.assets_file, plaintext=assets.encode(), key=self.keystore.userkey)

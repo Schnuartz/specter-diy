@@ -30,7 +30,17 @@ class StorageFallbackTest(unittest.TestCase):
             self.assertTrue((root / "release/disco-nobootloader.bin").exists())
             env["F469_DISABLE_QSPI"] = "1"
             subprocess.run(["bash", str(script), "nobootloader"], cwd=tmp, env=env, check=True, stdout=subprocess.PIPE)
-            self.assertIn("F469_DISABLE_QSPI=1", (root / "make.log").read_text())
+            make_log = (root / "make.log").read_text()
+            self.assertIn("F469_DISABLE_QSPI=1", make_log)
+            for args in ([], ["release"], ["main", "sign"]):
+                with self.subTest(args=args):
+                    rejected = subprocess.run(
+                        ["bash", str(script), *args], cwd=tmp, env=env,
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn("unsigned builds only", rejected.stderr)
+                    self.assertEqual((root / "make.log").read_text(), make_log)
             self.assertTrue((root / "release/defective-qspi/disco-nobootloader.bin").exists())
 
     def test_only_explicit_disabled_build_redirects_qspi(self):
@@ -171,11 +181,19 @@ class StorageFallbackTest(unittest.TestCase):
                          patch.object(manager.WalletClass, "from_path", side_effect=injected_from_path):
                         with self.assertRaises((OSError, WalletError), msg=failure):
                             manager.add_wallet(wallet)
-                    if failure == "post_sync":
-                        self.assertTrue(os.path.exists(final_path))
+                    if failure in ("rename", "post_sync"):
+                        self.assertEqual(os.path.exists(final_path), failure == "post_sync")
+                        self.assertEqual(os.path.exists(stage_path), failure == "rename")
+                        with self.assertRaisesRegex(WalletError, "Restart"):
+                            manager.add_wallet(wallet)
+                        with self.assertRaisesRegex(WalletError, "Restart"):
+                            manager.delete_wallet(manager.wallets[0])
+                        reopened = get_wallets_app(manager.keystore, "regtest").manager
                         self.assertFalse(os.path.exists(stage_path))
-                        loaded = manager.load_wallets()
-                        self.assertEqual(len(loaded), 2)
+                        self.assertEqual(len(reopened.wallets), 2 if failure == "post_sync" else 1)
+                        if failure == "post_sync":
+                            with self.assertRaisesRegex(WalletError, "already exists"):
+                                reopened.parse_wallet(str(wallet.descriptor))
                     else:
                         self.assertFalse(os.path.exists(final_path))
                         self.assertFalse(os.path.exists(stage_path))
@@ -192,9 +210,12 @@ class StorageFallbackTest(unittest.TestCase):
             os.mkdir(pending)
             with open(pending + "/descriptor", "wb") as f:
                 f.write(b"interrupted transaction")
+            possibly_aliased = manager.path + "/.pending-wallet-0"
+            os.mkdir(possibly_aliased)
             loaded = manager.load_wallets()
             self.assertEqual(len(loaded), 1)
             self.assertFalse(os.path.exists(pending))
+            self.assertTrue(os.path.exists(possibly_aliased))
             self.assertTrue(os.path.exists(manager.path + "/0/descriptor"))
         finally:
             clear_testdir()

@@ -111,6 +111,8 @@ class Specter:
         else:
             build_note = "Build type: %s" % _format_status(build_type)
         sections.append(build_note)
+        if platform.qspi_disabled():
+            sections.append("Experimental storage mode. Factory reset erases internal flash only.")
 
         return "\n\n".join(sections)
 
@@ -186,6 +188,12 @@ class Specter:
 
     async def setup(self):
         try:
+            if platform.take_completed_wipe():
+                message = "Internal flash and QSPI were erased."
+                if platform.qspi_disabled():
+                    message = "Internal flash was erased. Data on the disabled QSPI chip may remain."
+                await self.gui.alert("Factory reset complete", message)
+
             # check if the user already selected the keystore class
             if self.keystore is None:
                 await self.select_keystore()
@@ -634,16 +642,11 @@ class Specter:
                 return
             # WIPE
             elif menuitem == 123:
-                wipe_note = (
-                    "This erases wallet files, keys, and app data in internal "
-                    "flash and QSPI. SD cards and smartcards are not erased."
-                )
-                if (not platform.simulator and
-                        getattr(platform.pyb, "f469_qspi_disabled", 0)):
-                    wipe_note += (
-                        "\n\nThis firmware cannot access the QSPI chip. "
-                        "Existing data on it will remain."
-                    )
+                if platform.qspi_disabled():
+                    wipe_note = "This erases internal flash only. Data on the disabled QSPI chip may remain."
+                else:
+                    wipe_note = "This erases internal flash and QSPI."
+                wipe_note += " SD cards and smartcards keep their data."
                 if await self.gui.prompt(
                     "Wipe the device?",
                     wipe_note + "\n\nAre you sure?",
