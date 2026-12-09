@@ -98,22 +98,114 @@ class RAMKeyStore(KeyStore):
                 return False
             raise
 
+    def _aead_sidecar_paths(self, path, suffix):
+        if "/" in path:
+            directory, filename = path.rsplit("/", 1)
+            if not directory:
+                directory = "/"
+        else:
+            directory, filename = ".", path
+
+        prefix = filename + suffix
+        try:
+            entries = os.ilistdir(directory)
+        except OSError as e:
+            if e.args and e.args[0] == 2:  # ENOENT
+                return []
+            raise
+
+        matches = []
+        for entry in entries:
+            name = entry[0]
+            if name == prefix:
+                index = 0
+            elif name.startswith(prefix + "."):
+                number = name[len(prefix) + 1:]
+                if not number.isdigit():
+                    continue
+                index = int(number)
+            else:
+                continue
+
+            sidecar = directory.rstrip("/") + "/" + name
+            matches.append((index, sidecar))
+
+        matches.sort(key=lambda item: item[0], reverse=True)
+        return [item[1] for item in matches]
+
+    def _aead_paths_may_alias(self, first, second):
+        """Conservatively detect duplicate FAT entries left by a rename."""
+        try:
+            common_size = min(os.stat(first)[6], os.stat(second)[6])
+            with open(first, "rb") as left, open(second, "rb") as right:
+                while common_size:
+                    chunk_size = min(common_size, 256)
+                    left_chunk = left.read(chunk_size)
+                    right_chunk = right.read(chunk_size)
+                    if left_chunk != right_chunk:
+                        return False
+                    common_size -= chunk_size
+        except OSError:
+            # An unreadable sidecar must not be deleted on a guess.
+            return True
+        return True
+
+    def _remove_distinct_aead_sidecars(self, path, suffix):
+        removed = False
+        for sidecar in self._aead_sidecar_paths(path, suffix):
+            if self._aead_paths_may_alias(path, sidecar):
+                continue
+            os.remove(sidecar)
+            removed = True
+        if removed:
+            platform.sync()
+
+    def _reserve_aead_sidecar(self, path, suffix):
+        # A previous interrupted rename may have left an alias under the
+        # unsuffixed name. Keep it and use a fresh name rather than truncating
+        # or renaming over a file that may share the current cluster chain.
+        if self._aead_file_exists(path):
+            self._remove_distinct_aead_sidecars(path, suffix)
+        else:
+            # With no current file or recoverable backup, stale temporary
+            # files are uncommitted and can be discarded.
+            for sidecar in self._aead_sidecar_paths(path, suffix):
+                os.remove(sidecar)
+                platform.sync()
+        index = 0
+        while True:
+            sidecar = path + suffix if index == 0 else path + suffix + "." + str(index)
+            if not self._aead_file_exists(sidecar):
+                return sidecar
+            index += 1
+
     def _recover_aead_replacement(self, path, key):
-        backup = path + ".bak"
-        if not self._aead_file_exists(backup):
+        backups = self._aead_sidecar_paths(path, ".bak")
+        if not backups:
             return
         if self._aead_file_exists(path):
-            # Never discard the backup until the current file authenticates.
+            # Never discard a backup until the current file authenticates.
             with open(path, "rb") as f:
                 aead_decrypt(f.read(), key)
             platform.sync()
-            os.remove(backup)
+            self._remove_distinct_aead_sidecars(path, ".bak")
         else:
-            # The old file was moved aside before a failed replacement.
-            with open(backup, "rb") as f:
-                aead_decrypt(f.read(), key)
-            os.rename(backup, path)
-        platform.sync()
+            # The old file was moved aside before a failed replacement. Try
+            # the newest numbered backup first, then fall back to older ones.
+            first_error = None
+            for backup in backups:
+                try:
+                    with open(backup, "rb") as f:
+                        aead_decrypt(f.read(), key)
+                except Exception as e:
+                    if first_error is None:
+                        first_error = e
+                    continue
+                os.rename(backup, path)
+                platform.sync()
+                return
+            if first_error is not None:
+                raise first_error
 
     def save_aead(self, path, adata=b"", plaintext=b"", key=None):
         """Encrypts and saves plaintext and associated data to file"""
@@ -124,26 +216,32 @@ class RAMKeyStore(KeyStore):
         d = aead_encrypt(key, adata, plaintext)
         if platform.is_app_storage_path(path):
             self._recover_aead_replacement(path, key)
-            temporary = path + ".tmp"
-            backup = path + ".bak"
-            if self._aead_file_exists(temporary):
-                os.remove(temporary)
+            if self._aead_file_exists(path):
+                # Do not replace an unreadable current file. Besides failing
+                # closed, this makes stale-sidecar cleanup safe to evaluate.
+                with open(path, "rb") as f:
+                    aead_decrypt(f.read(), key)
+            temporary = self._reserve_aead_sidecar(path, ".tmp")
+            backup = None
+            if self._aead_file_exists(path):
+                backup = self._reserve_aead_sidecar(path, ".bak")
             if platform.is_qspi_path(path):
                 platform.ensure_qspi_space(len(d))
             with open(temporary, "wb") as f:
                 if f.write(d) != len(d):
                     raise OSError(28)  # ENOSPC / short FAT write
             platform.sync()
-            if self._aead_file_exists(path):
+            if backup is not None:
                 os.rename(path, backup)
                 platform.sync()
             # The destination is absent: FAT's rename-over-existing deletes the
             # old file first, so it must never be used for replacement.
             os.rename(temporary, path)
             platform.sync()
-            if self._aead_file_exists(backup):
-                os.remove(backup)
-                platform.sync()
+            with open(path, "rb") as f:
+                aead_decrypt(f.read(), key)
+            self._remove_distinct_aead_sidecars(path, ".tmp")
+            self._remove_distinct_aead_sidecars(path, ".bak")
             return
         with open(path, "wb") as f:
             if f.write(d) != len(d):
@@ -160,9 +258,16 @@ class RAMKeyStore(KeyStore):
         if key is None:
             raise KeyStoreError("Pass the key please")
         if platform.is_app_storage_path(path) and not self._aead_file_exists(path):
-            backup = path + ".bak"
-            if self._aead_file_exists(backup):
-                path = backup
+            first_error = None
+            for backup in self._aead_sidecar_paths(path, ".bak"):
+                try:
+                    with open(backup, "rb") as f:
+                        return aead_decrypt(f.read(), key)
+                except Exception as e:
+                    if first_error is None:
+                        first_error = e
+            if first_error is not None:
+                raise first_error
         with open(path, "rb") as f:
             data = f.read()
         return aead_decrypt(data, key)

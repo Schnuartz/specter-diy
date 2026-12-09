@@ -77,6 +77,11 @@ The SDRAM ramdisk is volatile temporary storage.
 Encrypted files on both application-storage paths use a synced temporary
 file and retain the authenticated previous file until replacement. This
 covers interrupted file replacements while the filesystem remains readable.
+With an authenticated current file, recovery compares stale `.tmp` and `.bak`
+sidecars against its shared data prefix before removing or reusing them. A
+matching prefix may indicate shared FAT clusters, so the sidecar is preserved
+and a numbered name is used. Numbered backups are checked newest first and
+only authenticated content is restored.
 The factory-reset log is stored separately from both filesystems.
 
 ### Wallet Data
