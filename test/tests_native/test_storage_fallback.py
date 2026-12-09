@@ -297,6 +297,34 @@ class StorageFallbackTest(unittest.TestCase):
         finally:
             clear_testdir()
 
+    def test_aead_recovery_preserves_possible_fat_alias_sidecars(self):
+        clear_testdir()
+        try:
+            ks = get_keystore()
+            path = "testdir/encrypted"
+            with patch.object(platform, "is_qspi_path", return_value=True), \
+                 patch.object(platform, "ensure_qspi_space"):
+                ks.save_aead(path, plaintext=b"old")
+                with open(path, "rb") as f:
+                    stored = f.read()
+                # Identical sidecar contents can mean FAT left two names for
+                # one cluster chain. Recovery must preserve both names.
+                for suffix in (".bak", ".tmp"):
+                    with open(path + suffix, "wb") as f:
+                        f.write(stored)
+
+                ks._recover_aead_replacement(path, ks.idkey)
+                temporary = ks._reserve_aead_sidecar(path, ".tmp")
+                backup = ks._reserve_aead_sidecar(path, ".bak")
+
+                self.assertEqual(temporary, path + ".tmp.1")
+                self.assertEqual(backup, path + ".bak.1")
+                self.assertTrue(os.path.exists(path + ".tmp"))
+                self.assertTrue(os.path.exists(path + ".bak"))
+                self.assertEqual(ks.load_aead(path)[1], b"old")
+        finally:
+            clear_testdir()
+
     def test_interruption_at_each_fallback_replacement_step(self):
         clear_testdir()
         try:
