@@ -62,11 +62,7 @@ class FlashKeyStore(RAMKeyStore):
             self._pin_attempts_max = data["pin_attempts_max"]
             self._pin_attempts_left = data["pin_attempts_left"]
         except Exception as e:
-            # this happens if someone tries to change PIN file
-            self.wipe(self.path)
-            raise CriticalErrorWipeImmediately(
-                "Something went terribly wrong!\nDevice is wiped!\n%s" % e
-            )
+            raise CriticalErrorWipeImmediately("Could not verify the PIN state: %s" % e)
 
     def create_empty_pin_file(self):
         self.pin = None
@@ -116,13 +112,10 @@ class FlashKeyStore(RAMKeyStore):
             # decrease the counter
             self._pin_attempts_left -= 1
             self.save_state()
-            # check we have attempts
-            if self._pin_attempts_left <= 0:
-                self.wipe(self.path)
-                raise CriticalErrorWipeImmediately("No more PIN attempts!\nWipe!")
         except Exception as e:
-            # convert any error to a critical error to wipe the device
             raise CriticalErrorWipeImmediately(str(e))
+        if self._pin_attempts_left <= 0:
+            raise CriticalErrorWipeImmediately("No PIN attempts left")
         # calculate hmac with entered PIN
         key = tagged_hash("pin", self.secret)
         pin_hmac = hmac.new(key=key, msg=pin.encode(), digestmod="sha256").digest()
@@ -153,6 +146,11 @@ class FlashKeyStore(RAMKeyStore):
         """Locks the keystore, requires PIN to unlock"""
         self._is_locked = True
         return self.is_locked
+
+    def clear_secrets(self):
+        super().clear_secrets()
+        self.pin = None
+        self.pin_secret = None
 
     def _change_pin(self, old_pin, new_pin):
         self._unlock(old_pin)

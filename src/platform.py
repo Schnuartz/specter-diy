@@ -2,9 +2,9 @@
 import sys
 import os
 import pyb
-import gc
 
 simulator = (sys.platform in ["linux", "darwin"])
+FLASH_QSPI_RESERVE_BYTES = 16 * 1024
 
 
 # Build metadata injected at boot time. Defaults represent the minimum
@@ -44,6 +44,19 @@ class CriticalErrorWipeImmediately(Exception):
 
 
 def maybe_mkdir(path):
+    # Check before allocating a directory or growing its parent on the shared
+    # internal-flash fallback. Existing directories need no new allocation.
+    if is_qspi_path(path):
+        try:
+            os.stat(path)
+            return
+        except OSError as e:
+            if not e.args or e.args[0] != 2:  # ENOENT
+                raise
+            ensure_qspi_space(1)
+        os.mkdir(path)
+        os.sync()
+        return
     try:
         os.mkdir(path)
     except:
@@ -116,7 +129,39 @@ class SDCard:
 
 def fpath(fname):
     """A small function to avoid % storage_root everywhere"""
+    # Only the explicitly configured defective-board firmware may redirect
+    # QSPI. A mount failure on a normal build must remain visible.
+    if not simulator and (fname == "/qspi" or fname.startswith("/qspi/")):
+        if qspi_disabled():
+            fname = "/flash/qspi" + fname[5:]
+        else:
+            os.stat("/qspi")
     return "%s%s" % (config.storage_root, fname)
+
+
+def is_qspi_path(path):
+    """Return whether path belongs to the limited QSPI replacement area."""
+    return (not simulator and
+            (path == "/flash/qspi" or path.startswith("/flash/qspi/")))
+
+
+def is_app_storage_path(path):
+    qspi = fpath("/qspi") if simulator else "/qspi"
+    return is_qspi_path(path) or path == qspi or path.startswith(qspi + "/")
+
+
+def ensure_qspi_space(required_bytes):
+    """Budget space for keystore writes on the shared FAT volume."""
+    if simulator or required_bytes <= 0:
+        return
+    stats = os.statvfs("/flash")
+    block_size = stats[0]
+    free_bytes = block_size * stats[3]
+    # Round up the file allocation and budget two additional filesystem
+    # blocks for a directory entry, parent growth and allocation metadata.
+    allocation = ((required_bytes + block_size - 1) // block_size + 2) * block_size
+    if free_bytes < FLASH_QSPI_RESERVE_BYTES + allocation:
+        raise OSError(28)  # ENOSPC
 
 
 if simulator:
@@ -265,10 +310,12 @@ def get_preallocated_ram():
         return sdram.preallocated_ptr(), sdram.preallocated_size()
 
 def sync():
-    try:
-        os.sync()
-    except:
-        pass
+    # The Unix simulator has no os.sync(); its files are test fixtures and do
+    # not need a hardware persistence barrier. On-device, propagate failures so
+    # callers never treat an unflushed write as durable.
+    if simulator:
+        return
+    os.sync()
 
 
 def file_exists(fname: str) -> bool:
@@ -357,33 +404,24 @@ def reboot():
         pyb.hard_reset()
 
 
+def qspi_disabled():
+    return not simulator and bool(getattr(pyb, "f469_qspi_disabled", 0))
+
+
+def take_completed_wipe():
+    take = getattr(pyb, "specter_take_completed_wipe", None)
+    return not simulator and take is not None and take()
+
+
 def wipe():
-    """
-    Blocks map in disco board
-    0: MBR
-    1   - 255:   reserved
-    256 - 447:   internal flash
-    448 - 33215: QSPI
-    """
-    # delete files normally in simulator
-    try:
-        delete_recursively(fpath("/flash"))
-        delete_recursively(fpath("/qspi"))
-    except:
-        pass
-    # on real hardware overwrite flash with random data
     if not simulator:
-        os.umount("/flash")
-        os.umount("/qspi")
-        f = pyb.Flash()
-        block_size = f.ioctl(5, None)
-        # wipe internal flash with random bytes
-        for i in range(256, 450):
-            b = os.urandom(block_size)
-            f.writeblocks(i, b)
-            del b
-            gc.collect()
-    # mpy will reformat fs on reboot
+        # The firmware commits the wipe request before it resets and clears
+        # storage during boot, before mounting any filesystem.
+        pyb.specter_wipe()
+        raise RuntimeError("Factory reset did not restart the device")
+
+    for path in ("/flash", "/qspi"):
+        delete_recursively(fpath(path))
     reboot()
 
 

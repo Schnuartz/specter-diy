@@ -11,7 +11,8 @@ The device uses three persistent storage areas, plus one volatile one:
 
 - **Internal Flash** (`/flash`) — keystore secrets, PIN state, saved
   mnemonics, network selection
-- **QSPI Flash** (`/qspi`) — wallet data, host settings, global settings
+- **QSPI Flash** (`/qspi`) — wallet data, host settings and global settings.
+  An explicitly selected defective-board build instead uses `/flash/qspi`.
 - **SD Card** (`/sd`) — optional mnemonic backups, exported files
 - **SDRAM ramdisk** (`/sdram`, volatile) — temporary storage for untrusted
   host data (e.g. PSBTs being processed); gone at power-off, never
@@ -59,6 +60,29 @@ from both the device secret and your PIN — so changing your PIN only
 requires re-encrypting this one key.
 
 ## QSPI Flash (`/qspi`)
+
+Production builds use the physical QSPI device. For testing on a board with
+defective QSPI, opt in with `F469_DISABLE_QSPI=1`.
+`build_firmware.sh` puts these experimental images in `release/defective-qspi`.
+Export or migrate data from the physical device before switching policies.
+The experimental firmware leaves that device untouched. Use
+`nobootloader` or `main bootloader assemble` for unsigned experimental builds.
+The release script's signing and production release targets reject this mode.
+
+Application writes in the fallback share the internal FAT filesystem with the
+keystore. The 16 KiB margin only budgets free space. Both types of data are
+exposed to the same filesystem failures and flash erase interruptions.
+The SDRAM ramdisk is volatile temporary storage.
+
+Encrypted files on both application-storage paths use a synced temporary
+file and retain the authenticated previous file until replacement. This
+covers interrupted file replacements while the filesystem remains readable.
+With an authenticated current file, recovery compares stale `.tmp` and `.bak`
+sidecars against its shared data prefix before removing or reusing them. A
+matching prefix may indicate shared FAT clusters, so the sidecar is preserved
+and a numbered name is used. Numbered backups are checked newest first and
+only authenticated content is restored.
+The factory-reset log is stored separately from both filesystems.
 
 ### Wallet Data
 

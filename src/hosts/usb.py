@@ -14,12 +14,11 @@ class USBHost(Host):
 
     ACK = b"ACK\r\n"
     RECOVERY_TIME = 10
+    DEFAULT_SETTINGS = {"enabled": False}
     settings_button = "USB communication"
 
     def __init__(self, path):
         super().__init__(path)
-        # USB is disabled by default
-        self.settings = { "enabled": False }
         self.usb = None
         self.f = None
 

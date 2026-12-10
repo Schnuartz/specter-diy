@@ -225,6 +225,10 @@ In this mode device can only operate when the smartcard is inserted!"""
         self.applet.lock()
         return self.is_locked
 
+    def clear_secrets(self):
+        super().clear_secrets()
+        self.applet.close_secure_channel()
+
     def _change_pin(self, old_pin, new_pin):
         # lock-unlock then change
         # so if we've got wrong PIN

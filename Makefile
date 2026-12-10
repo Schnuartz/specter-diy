@@ -14,6 +14,9 @@ FROZEN_MANIFEST_DEBUG ?= ../../../../manifests/debug.py
 FROZEN_MANIFEST_UNIX ?= ../../../../manifests/unix.py
 DEBUG ?= 0
 USE_DBOOT ?= 0
+F469_DISABLE_QSPI ?= 0
+F469_STM32_BUILD = build-$(BOARD)-dboot$(USE_DBOOT)-qspi-off$(F469_DISABLE_QSPI)
+F469_BUILD_FLAGS = BUILD=$(F469_STM32_BUILD) SPECTER_FACTORY_RESET=1 F469_DISABLE_QSPI=$(F469_DISABLE_QSPI)
 GIT_INFO ?= src/git_info.py
 
 $(TARGET_DIR):
@@ -29,7 +32,7 @@ $(EMBIT_INIT): | $(MPY_DIR)/mpy-cross/Makefile
 # cross-compiler
 mpy-cross: $(TARGET_DIR) $(MPY_DIR)/mpy-cross/Makefile $(EMBIT_INIT)
 	@echo Building cross-compiler
-	make -C $(MPY_DIR)/mpy-cross \
+	$(MAKE) -C $(MPY_DIR)/mpy-cross \
         DEBUG=$(DEBUG) \
         CFLAGS_EXTRA="$(MPY_CFLAGS)" && \
 	cp $(MPY_DIR)/mpy-cross/mpy-cross $(TARGET_DIR)
@@ -42,42 +45,45 @@ git-info:
 # disco board with bitcoin library
 disco: $(TARGET_DIR) mpy-cross $(MPY_DIR)/ports/stm32 git-info
 	@echo Building firmware
-	make -C $(MPY_DIR)/ports/stm32 \
+	$(MAKE) -C $(MPY_DIR)/ports/stm32 \
         BOARD=$(BOARD) \
         FLAVOR=$(FLAVOR) \
+        $(F469_BUILD_FLAGS) \
         USE_DBOOT=$(USE_DBOOT) \
         USER_C_MODULES=$(USER_C_MODULES) \
         FROZEN_MANIFEST=$(FROZEN_MANIFEST_DISCO) \
         DEBUG=$(DEBUG) \
         CFLAGS_EXTRA="$(MPY_CFLAGS)" && \
 	arm-none-eabi-objcopy -O binary \
-        $(MPY_DIR)/ports/stm32/build-STM32F469DISC/firmware.elf \
+        $(MPY_DIR)/ports/stm32/$(F469_STM32_BUILD)/firmware.elf \
         $(TARGET_DIR)/specter-diy.bin && \
-        cp $(MPY_DIR)/ports/stm32/build-STM32F469DISC/firmware.hex \
+        cp $(MPY_DIR)/ports/stm32/$(F469_STM32_BUILD)/firmware.hex \
                 $(TARGET_DIR)/specter-diy.hex
 
 # disco board with bitcoin library
+debug: F469_STM32_BUILD = build-$(BOARD)-debug-dboot$(USE_DBOOT)-qspi-off$(F469_DISABLE_QSPI)
 debug: $(TARGET_DIR) mpy-cross $(MPY_DIR)/ports/stm32 git-info
 	@echo Building firmware
-	make -C $(MPY_DIR)/ports/stm32 \
+	$(MAKE) -C $(MPY_DIR)/ports/stm32 \
         BOARD=$(BOARD) \
         FLAVOR=$(FLAVOR) \
+        $(F469_BUILD_FLAGS) \
         USE_DBOOT=$(USE_DBOOT) \
         USER_C_MODULES=$(USER_C_MODULES) \
         FROZEN_MANIFEST=$(FROZEN_MANIFEST_DEBUG) \
         DEBUG=$(DEBUG) \
         CFLAGS_EXTRA="$(MPY_CFLAGS)" && \
 	arm-none-eabi-objcopy -O binary \
-        $(MPY_DIR)/ports/stm32/build-STM32F469DISC/firmware.elf \
+        $(MPY_DIR)/ports/stm32/$(F469_STM32_BUILD)/firmware.elf \
         $(TARGET_DIR)/debug.bin && \
-	cp $(MPY_DIR)/ports/stm32/build-STM32F469DISC/firmware.hex \
+	cp $(MPY_DIR)/ports/stm32/$(F469_STM32_BUILD)/firmware.hex \
         $(TARGET_DIR)/debug.hex
 
 
 # unixport (simulator)
 unix: $(TARGET_DIR) mpy-cross $(MPY_DIR)/ports/unix git-info
 	@echo Building binary with frozen files
-	make -C $(MPY_DIR)/ports/unix \
+	$(MAKE) -C $(MPY_DIR)/ports/unix \
         USER_C_MODULES=$(USER_C_MODULES) \
         FROZEN_MANIFEST=$(FROZEN_MANIFEST_UNIX) \
         CFLAGS_EXTRA="$(MPY_CFLAGS)" && \
@@ -96,13 +102,11 @@ all: mpy-cross disco unix
 
 clean:
 	rm -rf $(TARGET_DIR)
-	make -C $(MPY_DIR)/mpy-cross clean
-	make -C $(MPY_DIR)/ports/unix \
+	$(MAKE) -C $(MPY_DIR)/mpy-cross clean
+	$(MAKE) -C $(MPY_DIR)/ports/unix \
 		USER_C_MODULES=$(USER_C_MODULES) \
 		FROZEN_MANIFEST=$(FROZEN_MANIFEST_UNIX) clean
-	make -C $(MPY_DIR)/ports/stm32 \
-		BOARD=$(BOARD) \
-		USER_C_MODULES=$(USER_C_MODULES) \
-		FROZEN_MANIFEST=$(FROZEN_MANIFEST_DISCO) clean
+	rm -rf $(MPY_DIR)/ports/stm32/build-$(BOARD)-dboot*-qspi-off* \
+		$(MPY_DIR)/ports/stm32/build-$(BOARD)-debug-dboot*-qspi-off*
 
 .PHONY: all clean git-info frozen-import-smoke

@@ -201,11 +201,8 @@ class LWalletManager(WalletManager):
         )
         # add blinding key to the descriptor
         desc = "blinded(slip77(%s),%s)" % (self.keystore.slip77_key, desc)
-        w = self.WalletClass.parse("Default&"+desc, path)
-        # pass keystore to encrypt data
-        w.save(self.keystore)
-        platform.sync()
-        return w
+        w = self.WalletClass.parse("Default&"+desc)
+        return self._save_wallet_transactionally(w, path)
 
     def _copy_kv(self, fout, psbtv, key):
         # find offset of the key if it exists
@@ -591,6 +588,7 @@ class LWalletManager(WalletManager):
         return self.assets_path + "/assets_" + self.network
 
     def save_assets(self):
+        self._require_wallet_storage()
         platform.maybe_mkdir(self.assets_path)
         assets = self.assets_json()
         self.keystore.save_aead(self.assets_file, plaintext=assets.encode(), key=self.keystore.userkey)
