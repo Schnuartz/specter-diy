@@ -4,6 +4,15 @@
 set -euo pipefail
 test "$(pwd -P)" = "$(git rev-parse --show-toplevel)"
 
+tracked_tree_snapshot() {
+  # Include staged and unstaged tracked changes in the root and every
+  # initialized submodule. The build container has a writable source mount.
+  printf 'root %s\n' "$(git diff --binary --no-ext-diff HEAD -- | sha256sum | awk '{print $1}')"
+  printf 'submodules\n%s\n' "$(git submodule status --recursive)"
+  git submodule foreach --quiet --recursive \
+    'printf "%s %s\n" "$displaypath" "$(git diff --binary --no-ext-diff HEAD -- | sha256sum | awk '\''{print $1}'\'')"'
+}
+
 # Prepare a new output tree before any workflow step writes metadata into it.
 # Refuse even a dangling symlink so output redirections cannot follow it.
 if [[ "$#" -eq 1 && "$1" == "--prepare" ]]; then
@@ -130,6 +139,7 @@ done
 metadata_snapshot="$(sha256sum "${metadata_paths[@]}")"
 
 cp bootloader/keys/production/pubkeys.c bootloader/keys/selfsigned/pubkeys.c
+source_snapshot="$(tracked_tree_snapshot)"
 docker build --platform linux/amd64 -t specter-reproducible .
 
 build_log="$(mktemp)"
@@ -154,6 +164,10 @@ fi
 assert_release_root build-output
 validate_metadata_files
 validate_build_inputs
+if [[ "$(tracked_tree_snapshot)" != "$source_snapshot" ]]; then
+  echo "Tracked source files changed during the production build" >&2
+  exit 1
+fi
 if [[ "$(sha256sum "${metadata_paths[@]}")" != "$metadata_snapshot" ]]; then
   echo "Build metadata changed during the production build" >&2
   exit 1
