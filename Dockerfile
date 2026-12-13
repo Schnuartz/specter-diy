@@ -5,8 +5,16 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 # The pinned Python base image has an older CA bundle. Refresh trusted roots
 # before downloading the compiler; keep curl's TLS verification enabled.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
+RUN set -eu; \
+    for attempt in 1 2 3; do \
+        if apt-get update && \
+           apt-get install -y --no-install-recommends ca-certificates; then \
+            break; \
+        fi; \
+        rm -rf /var/lib/apt/lists/*; \
+        if [ "$attempt" -eq 3 ]; then exit 1; fi; \
+        sleep "$attempt"; \
+    done; \
     rm -rf /var/lib/apt/lists/*
 
 # ARM Embedded Toolchain
