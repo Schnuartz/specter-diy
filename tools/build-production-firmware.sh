@@ -5,12 +5,22 @@ set -euo pipefail
 test "$(pwd -P)" = "$(git rev-parse --show-toplevel)"
 
 tracked_tree_snapshot() {
-  # Include staged and unstaged tracked changes in the root and every
-  # initialized submodule. The build container has a writable source mount.
+  # Include staged/unstaged tracked changes and untracked non-ignored files in
+  # the root and every initialized submodule. The build container has a
+  # writable source mount. This detects persistent changes, not transient
+  # modify-and-restore behavior or changes to Git metadata/configuration.
+  untracked_snapshot="$(
+    git ls-files --others --exclude-standard -z |
+      sort -z |
+      xargs -0 -r sha256sum -- |
+      sha256sum |
+      awk '{print $1}'
+  )"
   printf 'root %s\n' "$(git diff --binary --no-ext-diff HEAD -- | sha256sum | awk '{print $1}')"
+  printf 'root-untracked %s\n' "$untracked_snapshot"
   printf 'submodules\n%s\n' "$(git submodule status --recursive)"
   git submodule foreach --quiet --recursive \
-    'printf "%s %s\n" "$displaypath" "$(git diff --binary --no-ext-diff HEAD -- | sha256sum | awk '\''{print $1}'\'')"'
+    'printf "%s tracked %s\n" "$displaypath" "$(git diff --binary --no-ext-diff HEAD -- | sha256sum | awk '\''{print $1}'\'')"; printf "%s untracked %s\n" "$displaypath" "$(git ls-files --others --exclude-standard -z | sort -z | xargs -0 -r sha256sum -- | sha256sum | awk '\''{print $1}'\'')"'
 }
 
 # Prepare a new output tree before any workflow step writes metadata into it.
@@ -165,7 +175,7 @@ assert_release_root build-output
 validate_metadata_files
 validate_build_inputs
 if [[ "$(tracked_tree_snapshot)" != "$source_snapshot" ]]; then
-  echo "Tracked source files changed during the production build" >&2
+  echo "Source files changed during the production build" >&2
   exit 1
 fi
 if [[ "$(sha256sum "${metadata_paths[@]}")" != "$metadata_snapshot" ]]; then

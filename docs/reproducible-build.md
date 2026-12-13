@@ -6,6 +6,8 @@ Release builds (`./build_firmware.sh`) embed no clone-local provenance at all: t
 
 **Historical note:** this does not retroactively change the published `v1.10.3` tag or its binaries, whose hash still depends on the git metadata embedded when that release was built.
 
+The production workflow checks tracked and non-ignored untracked source files before and after the container build, including initialized submodules. This detects persistent working-tree changes during the build. It does not detect a file that is modified and restored between snapshots, or changes to local Git metadata/configuration; the workflow therefore also starts from clean, isolated checkouts and only builds commits on reviewed master history.
+
 From the root of the repository:
 
 1. Set up bootloader to use production keys:

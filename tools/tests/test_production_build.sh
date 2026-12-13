@@ -20,6 +20,11 @@ grep -Fq 'run: bash -n tools/tests/test_production_build.sh' "$contract"
 grep -Fq 'name: Verify pre-sign artifacts after metadata write' "$workflow"
 grep -Fq 'sha256sum --check sha256.presign.txt' "$workflow"
 grep -Fq 'python3 "$GITHUB_WORKSPACE/trusted/bootloader/tools/parse_pubkeys.py"' "$workflow"
+trusted_checkout_line="$(grep -nF 'name: Checkout trusted build orchestration' "$workflow" | cut -d: -f1)"
+trusted_checkout_end=$((trusted_checkout_line + 8))
+sed -n "$trusted_checkout_line,$trusted_checkout_end"p "$workflow" | grep -Fq 'submodules: recursive'
+grep -Fq 'name: Build production firmware with recursive submodules' "$contract"
+grep -Fq 'bash tools/build-production-firmware.sh' "$contract"
 prepare_line="$(grep -nF 'build-production-firmware.sh" --prepare' "$workflow" | head -1 | cut -d: -f1)"
 ancestry_line="$(grep -nF 'name: Refuse unreviewed refs' "$workflow" | cut -d: -f1)"
 metadata_line="$(grep -nF 'name: Record exact build inputs' "$workflow" | cut -d: -f1)"
@@ -51,7 +56,9 @@ case "$1" in
       release-symlink) rm -rf release; ln -s missing-release release ;;
       mutate-key) printf 'changed key\n' > bootloader/keys/production/pubkeys.c ;;
       mutate-source) printf 'changed build input\n' > build_firmware.sh ;;
+      mutate-untracked) printf 'new injected input\n' > extra-build-input.txt ;;
       mutate-submodule) printf 'changed submodule input\n' > bootloader/test-submodule/input.txt ;;
+      mutate-submodule-untracked) printf 'new submodule input\n' > bootloader/test-submodule/extra-input.txt ;;
       mutate-metadata)
         printf 'replacement key metadata\n' > release/meta/production-keys.txt
         ;;
@@ -77,10 +84,11 @@ fixture() {
   mkdir -p "$root/$1/bootloader/keys/"{production,selfsigned}
   cd "$root/$1"
   git init -q
+  printf '/release/\n/build.log\n' > .gitignore
   echo 'public key fixture' > bootloader/keys/production/pubkeys.c
   echo 'selfsigned key fixture' > bootloader/keys/selfsigned/pubkeys.c
   echo 'build input fixture' > build_firmware.sh
-  git add bootloader/keys/production/pubkeys.c bootloader/keys/selfsigned/pubkeys.c build_firmware.sh
+  git add .gitignore bootloader/keys/production/pubkeys.c bootloader/keys/selfsigned/pubkeys.c build_firmware.sh
   git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
 }
 prepare_metadata() {
@@ -113,7 +121,7 @@ cmp bootloader/keys/{production,selfsigned}/pubkeys.c
 (cd release && sha256sum --check sha256.presign.txt)
 test ! -e release/sha256.txt
 reject
-for case_name in fail missing mismatch empty symlink unexpected-output release-symlink mutate-key mutate-source mutate-metadata mutate-source-commit mutate-submodules build-log-symlink; do
+for case_name in fail missing mismatch empty symlink unexpected-output release-symlink mutate-key mutate-source mutate-untracked mutate-metadata mutate-source-commit mutate-submodules build-log-symlink; do
   fixture "$case_name"
   prepare_metadata
   BUILD_CASE="$case_name" reject
@@ -132,6 +140,20 @@ git add .gitmodules bootloader/test-submodule
 git -c user.name=Test -c user.email=test@example.invalid commit -qm 'add tracked submodule fixture'
 prepare_metadata
 BUILD_CASE=mutate-submodule reject
+test ! -e release/sha256.presign.txt
+fixture mutate_submodule_untracked_tree
+mkdir -p "$root/submodule-untracked-source"
+cd "$root/submodule-untracked-source"
+git init -q
+echo 'submodule input fixture' > input.txt
+git add input.txt
+git -c user.name=Test -c user.email=test@example.invalid commit -qm fixture
+cd "$root/mutate_submodule_untracked_tree"
+git -c protocol.file.allow=always submodule add --quiet "$root/submodule-untracked-source" bootloader/test-submodule
+git add .gitmodules bootloader/test-submodule
+git -c user.name=Test -c user.email=test@example.invalid commit -qm 'add tracked submodule fixture'
+prepare_metadata
+BUILD_CASE=mutate-submodule-untracked reject
 test ! -e release/sha256.presign.txt
 fixture stale_log
 prepare_metadata

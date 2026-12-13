@@ -72,6 +72,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: trusted
+          submodules: recursive
           persist-credentials: false
 
       - name: Checkout exact source
@@ -168,13 +169,12 @@ jobs:
                 message ./release/specter_upgrade.bin
           )"
 
-          if [ -z "$MESSAGE" ] || [[ "$MESSAGE" == *$'\n'* || "$MESSAGE" == *$'\r'* ]]; then
-            echo "ERROR: signing message is empty or contains line breaks."
+          if [[ ! "$MESSAGE" =~ ^[a-z0-9.-]{8,90}$ ]]; then
+            echo "ERROR: signing message is not a single printable release message."
             exit 1
           fi
 
           printf '%s\n' "$MESSAGE" > release/meta/signing-message.txt
-          printf 'SIGNING_MESSAGE=%s\n' "$MESSAGE" >> "$GITHUB_ENV"
 
       - name: Verify pre-sign artifacts after metadata write
         shell: bash
@@ -197,6 +197,22 @@ jobs:
           set -euo pipefail
 
           COMMIT="$(git rev-parse HEAD)"
+
+          RELEASE_TAG="${BUILD_REF#refs/tags/}"
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            RELEASE_TAG="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            MAIN_VERSION="$(docker run --rm --platform linux/amd64 --network none \
+              -v "$PWD:/app:ro" specter-reproducible \
+              python3 ./bootloader/tools/upgrade-generator.py dump ./release/specter_upgrade.bin \
+              | awk '/^SECTION "main"/{section=1} section&&/^  version:/{print $2; exit}')"
+            if [[ ! "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+              echo "ERROR: cannot derive a valid release version from the built main firmware."
+              exit 1
+            fi
+            RELEASE_TAG="v$MAIN_VERSION"
+          fi
 
           KEYSET_HASH="$(
             awk '{print $1}' \
@@ -235,7 +251,7 @@ jobs:
             echo "(Bitcoin-style message signature, Base64):**"
             echo ""
             echo '```text'
-            echo "$SIGNING_MESSAGE"
+            cat release/meta/signing-message.txt
             echo '```'
             echo ""
 
@@ -281,7 +297,7 @@ jobs:
             echo '```bash'
             echo 'gh api repos/cryptoadvance/specter-diy/dispatches \'
             echo '  -f event_type=release-finalize \'
-            echo '  -F "client_payload[release_tag]=v1.10.5" \'
+            echo "  -F \"client_payload[release_tag]=$RELEASE_TAG\" \\"
             echo '  -F "client_payload[signature_1]=<base64>" \'
             echo '  -F "client_payload[signature_2]=<base64>" \'
             echo '  -F "client_payload[signature_3]=<base64>" \'

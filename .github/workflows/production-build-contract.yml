@@ -5,15 +5,33 @@ on:
     paths:
       - 'tools/build-production-firmware.sh'
       - 'tools/tests/test_production_build.sh'
+      - 'Dockerfile'
+      - 'build_firmware.sh'
+      - 'bootloader'
+      - 'f469-disco/**'
+      - 'src/**'
+      - 'lib/**'
+      - 'Makefile'
+      - 'makefile'
       - '.github/workflows/production-build-contract.yml'
       - '.github/workflows/reproducible-build.yml'
+      - '.github/workflows/release-finalize.yml'
   push:
     branches: [master]
     paths:
       - 'tools/build-production-firmware.sh'
       - 'tools/tests/test_production_build.sh'
+      - 'Dockerfile'
+      - 'build_firmware.sh'
+      - 'bootloader'
+      - 'f469-disco/**'
+      - 'src/**'
+      - 'lib/**'
+      - 'Makefile'
+      - 'makefile'
       - '.github/workflows/production-build-contract.yml'
       - '.github/workflows/reproducible-build.yml'
+      - '.github/workflows/release-finalize.yml'
 
 permissions:
   contents: read
@@ -29,3 +47,41 @@ jobs:
       - run: bash -n tools/build-production-firmware.sh
       - run: bash -n tools/tests/test_production_build.sh
       - run: bash tools/tests/test_production_build.sh
+
+  firmware-integration:
+    name: Build production firmware with recursive submodules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout tested source and all submodules
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare clean release metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/build-production-firmware.sh --prepare
+          git rev-parse HEAD > release/meta/source-commit.txt
+          git submodule status --recursive > release/meta/submodules.txt
+          sha256sum bootloader/keys/production/pubkeys.c \
+            > release/meta/production-pubkeys.sha256
+          python3 bootloader/tools/parse_pubkeys.py \
+            bootloader/keys/production/pubkeys.c \
+            > release/meta/production-keys.txt
+
+      - name: Build through the shared production helper
+        run: bash tools/build-production-firmware.sh
+
+      - name: Verify the production build output
+        shell: bash
+        run: |
+          set -euo pipefail
+          for artifact in initial_firmware.bin specter_upgrade.bin specter_upgrade_unsigned.bin; do
+            test -s "release/$artifact"
+            test ! -L "release/$artifact"
+          done
+          cmp release/specter_upgrade.bin release/specter_upgrade_unsigned.bin
+          (cd release && sha256sum --check sha256.presign.txt)
