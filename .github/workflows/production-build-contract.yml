@@ -47,4 +47,3 @@ jobs:
       - run: bash -n tools/build-production-firmware.sh
       - run: bash -n tools/tests/test_production_build.sh
       - run: bash tools/tests/test_production_build.sh
-
