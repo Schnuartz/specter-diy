@@ -31,6 +31,7 @@ import argparse
 import io
 import importlib.util
 import os
+import struct
 import sys
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -65,6 +66,46 @@ class PolicyResult:
         return self.ok
 
 
+def raw_signature_fingerprints(upgrade_bytes):
+    """Read serialized signature records without the parser's dict deduplication."""
+    header_size = 256
+    signature_record_size = 80
+    offset = 0
+    signature_sections = 0
+    fingerprints = []
+
+    while offset < len(upgrade_bytes):
+        if len(upgrade_bytes) - offset < header_size:
+            raise ValueError("truncated section header")
+        header = upgrade_bytes[offset:offset + header_size]
+        name = header[8:24].split(b"\0", 1)[0]
+        payload_size = struct.unpack_from("<I", header, 28)[0]
+        payload_start = offset + header_size
+        payload_end = payload_start + payload_size
+        if payload_end > len(upgrade_bytes):
+            raise ValueError("section payload extends beyond the upgrade file")
+
+        if name == b"sign":
+            signature_sections += 1
+            payload = upgrade_bytes[payload_start:payload_end]
+            if len(payload) % signature_record_size:
+                raise ValueError("signature payload has a partial record")
+            fingerprints.extend(
+                payload[pos:pos + 16]
+                for pos in range(0, len(payload), signature_record_size)
+            )
+
+        offset = payload_end
+
+    if offset != len(upgrade_bytes):
+        raise ValueError("trailing bytes after final section")
+    if signature_sections != 1:
+        raise ValueError(
+            f"expected one signature section, found {signature_sections}"
+        )
+    return fingerprints
+
+
 def check_signatures(upgrade_bytes, pubkeys_c_path, boot_threshold,
                      main_threshold, provided_count=None):
     """Return a PolicyResult for an already-signed upgrade file (bytes)."""
@@ -93,6 +134,18 @@ def check_signatures(upgrade_bytes, pubkeys_c_path, boot_threshold,
             [], False, main_threshold,
         )
 
+    # Inspect the serialized records before load_sections() creates a dict,
+    # where duplicate fingerprints would overwrite one another.
+    try:
+        raw_fingerprints = raw_signature_fingerprints(upgrade_bytes)
+    except ValueError as exc:
+        return PolicyResult(False, f"malformed serialized signature records: {exc}",
+                            [], False, 0)
+
+    if len(set(raw_fingerprints)) != len(raw_fingerprints):
+        return PolicyResult(False, "signature section contains a duplicate raw signer record",
+                            [], False, 0)
+
     sections = load_sections(io.BytesIO(upgrade_bytes))
     payload_sections, sig_section = parse_sections(sections)
     if sig_section is None:
@@ -113,11 +166,19 @@ def check_signatures(upgrade_bytes, pubkeys_c_path, boot_threshold,
 
     sigs = sig_section.signatures
 
-    if provided_count is not None and len(sigs) != provided_count:
+    if len(raw_fingerprints) != len(sigs):
+        return PolicyResult(
+            False,
+            f"signature section contains {len(raw_fingerprints)} raw records but "
+            f"the parser recognized {len(sigs)} distinct signers",
+            [], is_bootloader, threshold,
+        )
+
+    if provided_count is not None and len(raw_fingerprints) != provided_count:
         return PolicyResult(
             False,
             f"{provided_count} signatures provided but the upgrade file holds "
-            f"{len(sigs)} distinct signers (duplicate signer?)",
+            f"{len(raw_fingerprints)} raw signature records (duplicate signer?)",
             [], is_bootloader, threshold,
         )
 
@@ -164,7 +225,7 @@ def main(argv=None):
     ap.add_argument("--main-threshold", type=int, required=True)
     ap.add_argument("--provided-count", type=int, default=None,
                     help="number of signatures that were imported; if given, "
-                         "must equal the number of distinct signers in the file")
+                         "must equal the number of serialized signature records")
     args = ap.parse_args(argv)
 
     with open(args.upgrade, "rb") as fh:

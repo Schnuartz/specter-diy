@@ -13,6 +13,11 @@ import io
 import os
 import sys
 import importlib.util
+import struct
+import subprocess
+import tempfile
+import zlib
+from pathlib import Path
 
 import pytest
 
@@ -99,6 +104,53 @@ def check(upgrade_bytes, provided_count):
     )
 
 
+def append_duplicate_raw_signature(upgrade_bytes):
+    """Append a serialized duplicate while keeping the section CRCs valid."""
+    data = bytearray(upgrade_bytes)
+    offset = 0
+    while offset < len(data):
+        header = bytearray(data[offset:offset + 256])
+        name = bytes(header[8:24]).split(b"\0", 1)[0]
+        payload_size = struct.unpack_from("<I", header, 28)[0]
+        payload_start = offset + 256
+        payload_end = payload_start + payload_size
+        payload = bytes(data[payload_start:payload_end])
+        if name == b"sign":
+            assert payload_size >= 80
+            new_payload = payload + payload[:80]
+            struct.pack_into("<I", header, 28, len(new_payload))
+            struct.pack_into("<I", header, 32, zlib.crc32(new_payload) & 0xFFFFFFFF)
+            struct.pack_into("<I", header, 252, zlib.crc32(header[:252]) & 0xFFFFFFFF)
+            return bytes(data[:offset]) + bytes(header) + new_payload + bytes(data[payload_end:])
+        offset = payload_end
+    raise AssertionError("signature section not found")
+
+
+def mutate_signature(upgrade_bytes):
+    sections = _ug.load_sections(io.BytesIO(upgrade_bytes))
+    _, signature_section = _ug.parse_sections(sections)
+    fingerprint = next(iter(signature_section.signatures))
+    signature = bytearray(signature_section.signatures[fingerprint])
+    signature[10] ^= 0xFF
+    signature_section.signatures[fingerprint] = bytes(signature)
+    out = io.BytesIO()
+    _ug.write_sections(out, sections)
+    return out.getvalue()
+
+
+def mutate_payload(upgrade_bytes):
+    data = bytearray(upgrade_bytes)
+    header = bytearray(data[:256])
+    payload_size = struct.unpack_from("<I", header, 28)[0]
+    assert payload_size > 0
+    data[256] ^= 0x01
+    payload = bytes(data[256:256 + payload_size])
+    struct.pack_into("<I", header, 32, zlib.crc32(payload) & 0xFFFFFFFF)
+    struct.pack_into("<I", header, 252, zlib.crc32(header[:252]) & 0xFFFFFFFF)
+    data[:256] = header
+    return bytes(data)
+
+
 # --- bootloader upgrade: vendor-only, threshold 2 ---------------------------
 def test_two_distinct_vendor_signatures_accepted():
     u = sign_with(build_unsigned(with_boot=True), "vend1", "vend2")
@@ -171,6 +223,69 @@ def test_duplicate_signer_backstop_in_verifier():
     u = sign_with(build_unsigned(with_boot=True), "vend1", "vend2")
     res = check(u, 3)  # claim 3 provided but file has 2 distinct signers
     assert not res.ok and "duplicate signer" in res.reason
+
+
+def test_duplicate_raw_signature_record_rejected():
+    u = sign_with(build_unsigned(with_boot=True), "vend1", "vend2")
+    u = append_duplicate_raw_signature(u)
+    res = check(u, 2)
+    assert not res.ok and "duplicate raw signer record" in res.reason
+
+
+def test_final_package_cli_accepts_valid_and_rejects_bad_signatures():
+    valid = sign_with(build_unsigned(with_boot=True), "vend1", "vend2")
+    cases = (
+        (valid, 0, "ACCEPTED"),
+        (mutate_signature(valid), 1, "invalid signature"),
+        (mutate_payload(valid), 1, "invalid signature"),
+        (append_duplicate_raw_signature(valid), 1, "duplicate raw signer record"),
+    )
+
+    with tempfile.TemporaryDirectory() as temp:
+        final_file = Path(temp) / "final-release" / "specter_upgrade_test.bin"
+        final_file.parent.mkdir()
+        for contents, expected_code, expected_output in cases:
+            final_file.write_bytes(contents)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    vrs.__file__,
+                    "--upgrade", str(final_file),
+                    "--pubkeys", TEST_PUBKEYS_C,
+                    "--boot-threshold", str(BOOT_THRESHOLD),
+                    "--main-threshold", str(MAIN_THRESHOLD),
+                    "--provided-count", "2",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            assert result.returncode == expected_code, result.stdout + result.stderr
+            assert expected_output in result.stdout
+
+
+def test_release_finalize_workflow_uses_trusted_post_package_gate():
+    workflow_path = Path(REPO_ROOT) / ".github/workflows/release-finalize.yml"
+    workflow = workflow_path.read_text(encoding="utf-8")
+    assert "\n  workflow_dispatch:" not in workflow
+
+    required_steps = (
+        "name: Checkout exact release tag",
+        "name: Prepare clean release output directory",
+        "name: Validate release tag and bind it to reviewed master",
+        "name: Prepare final release files and SHA-256 manifest",
+        "name: Enforce bootloader signature policy (trusted verifier from master)",
+        "name: Create final release summary",
+    )
+    positions = [workflow.index(step) for step in required_steps]
+    assert positions == sorted(positions)
+    assert 'build-production-firmware.sh" --prepare' in workflow
+    assert '--upgrade "$FINAL_DIR/specter_upgrade_${RELEASE_TAG}.bin"' in workflow
+    assert "Final release package matches the exact allowlist." in workflow
+
+    policy = workflow[positions[4]:positions[5]]
+    assert "docker run" not in policy
+    assert "python3 ./bootloader/tools/" not in policy
 
 
 # --- main-firmware-only upgrade: vendor OR maintainer, threshold 3 ----------
