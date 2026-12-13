@@ -3,20 +3,6 @@ ENV LANG=C.UTF-8
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-# The pinned Python base image has an older CA bundle. Refresh trusted roots
-# before downloading the compiler; keep curl's TLS verification enabled.
-RUN set -eu; \
-    for attempt in 1 2 3; do \
-        if apt-get update && \
-           apt-get install -y --no-install-recommends ca-certificates; then \
-            break; \
-        fi; \
-        rm -rf /var/lib/apt/lists/*; \
-        if [ "$attempt" -eq 3 ]; then exit 1; fi; \
-        sleep "$attempt"; \
-    done; \
-    rm -rf /var/lib/apt/lists/*
-
 # ARM Embedded Toolchain
 # Integrity is checked using the MD5 checksum provided by ARM at https://developer.arm.com/tools-and-software/open-source-software/developer-tools/gnu-toolchain/gnu-rm/downloads
 RUN curl -sSfL -o arm-toolchain.tar.bz2 "https://developer.arm.com/-/media/Files/downloads/gnu-rm/9-2020q2/gcc-arm-none-eabi-9-2020-q2-update-x86_64-linux.tar.bz2?revision=05382cca-1721-44e1-ae19-1e7c3dc96118&rev=05382cca172144e1ae191e7c3dc96118&hash=3ACFE672E449EBA7A21773EE284A88BC7DFA5044" && \

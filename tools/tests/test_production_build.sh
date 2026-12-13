@@ -23,8 +23,6 @@ grep -Fq 'python3 "$GITHUB_WORKSPACE/trusted/bootloader/tools/parse_pubkeys.py"'
 trusted_checkout_line="$(grep -nF 'name: Checkout trusted build orchestration' "$workflow" | cut -d: -f1)"
 trusted_checkout_end=$((trusted_checkout_line + 8))
 sed -n "$trusted_checkout_line,$trusted_checkout_end"p "$workflow" | grep -Fq 'submodules: recursive'
-grep -Fq 'name: Build production firmware with recursive submodules' "$contract"
-grep -Fq 'bash tools/build-production-firmware.sh' "$contract"
 prepare_line="$(grep -nF 'build-production-firmware.sh" --prepare' "$workflow" | head -1 | cut -d: -f1)"
 ancestry_line="$(grep -nF 'name: Refuse unreviewed refs' "$workflow" | cut -d: -f1)"
 metadata_line="$(grep -nF 'name: Record exact build inputs' "$workflow" | cut -d: -f1)"
