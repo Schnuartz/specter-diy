@@ -9,18 +9,23 @@ tracked_tree_snapshot() {
   # the root and every initialized submodule. The build container has a
   # writable source mount. This detects persistent changes, not transient
   # modify-and-restore behavior or changes to Git metadata/configuration.
-  untracked_snapshot="$(
+  local tracked untracked submodules
+  tracked="$(git diff --binary --no-ext-diff HEAD -- | sha256sum | awk '{print $1}')" || return 1
+  untracked="$(
     git ls-files --others --exclude-standard -z |
       sort -z |
       xargs -0 -r sha256sum -- |
       sha256sum |
       awk '{print $1}'
-  )"
-  printf 'root %s\n' "$(git diff --binary --no-ext-diff HEAD -- | sha256sum | awk '{print $1}')"
-  printf 'root-untracked %s\n' "$untracked_snapshot"
-  printf 'submodules\n%s\n' "$(git submodule status --recursive)"
+  )" || return 1
+  submodules="$(git submodule status --recursive)" || return 1
+  printf 'root %s\nroot-untracked %s\nsubmodules\n%s\n' "$tracked" "$untracked" "$submodules"
   git submodule foreach --quiet --recursive \
-    'printf "%s tracked %s\n" "$displaypath" "$(git diff --binary --no-ext-diff HEAD -- | sha256sum | awk '\''{print $1}'\'')"; printf "%s untracked %s\n" "$displaypath" "$(git ls-files --others --exclude-standard -z | sort -z | xargs -0 -r sha256sum -- | sha256sum | awk '\''{print $1}'\'')"'
+    'bash -euo pipefail -c '\''
+      tracked="$(git diff --binary --no-ext-diff HEAD -- | sha256sum | cut -d " " -f1)"
+      untracked="$(git ls-files --others --exclude-standard -z | sort -z | xargs -0 -r sha256sum -- | sha256sum | cut -d " " -f1)"
+      printf "%s tracked %s\n%s untracked %s\n" "$1" "$tracked" "$1" "$untracked"
+    '\'' _ "$displaypath"'
 }
 
 # Prepare a new output tree before any workflow step writes metadata into it.
@@ -166,15 +171,16 @@ if [[ -e build.log || -L build.log ]]; then
   echo "Build container created an unexpected build log" >&2
   exit 1
 fi
-cp -- "$build_log" build.log
 if [[ "$docker_status" -ne 0 ]]; then
+  cp -- "$build_log" build.log
   exit "$docker_status"
 fi
 
 assert_release_root build-output
 validate_metadata_files
 validate_build_inputs
-if [[ "$(tracked_tree_snapshot)" != "$source_snapshot" ]]; then
+after_snapshot="$(tracked_tree_snapshot)"
+if [[ "$after_snapshot" != "$source_snapshot" ]]; then
   echo "Source files changed during the production build" >&2
   exit 1
 fi
@@ -182,6 +188,7 @@ if [[ "$(sha256sum "${metadata_paths[@]}")" != "$metadata_snapshot" ]]; then
   echo "Build metadata changed during the production build" >&2
   exit 1
 fi
+cp -- "$build_log" build.log
 [[ -f build.log && ! -L build.log && -s build.log ]]
 
 for artifact in initial_firmware.bin specter_upgrade.bin specter_upgrade_unsigned.bin; do

@@ -82,7 +82,7 @@ fixture() {
   mkdir -p "$root/$1/bootloader/keys/"{production,selfsigned}
   cd "$root/$1"
   git init -q
-  printf '/release/\n/build.log\n' > .gitignore
+  printf '/release/\n' > .gitignore
   echo 'public key fixture' > bootloader/keys/production/pubkeys.c
   echo 'selfsigned key fixture' > bootloader/keys/selfsigned/pubkeys.c
   echo 'build input fixture' > build_firmware.sh
