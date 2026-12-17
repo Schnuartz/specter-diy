@@ -359,6 +359,46 @@ def test_release_gate_requires_combined_upgrade_expected_version_and_snapshot():
     assert not res.ok and "unsigned snapshot" in res.reason
 
 
+def test_release_gate_cli_enforces_constraints(tmp_path):
+    def run_cli(unsigned, signed, *, initial=None):
+        upgrade_path = tmp_path / "upgrade.bin"
+        unsigned_path = tmp_path / "unsigned.bin"
+        upgrade_path.write_bytes(signed)
+        unsigned_path.write_bytes(unsigned)
+        _, signature_section = _ug.parse_sections(
+            _ug.load_sections(io.BytesIO(signed))
+        )
+        args = [
+            "--upgrade", str(upgrade_path),
+            "--pubkeys", TEST_PUBKEYS_C,
+            "--provided-count", str(len(signature_section.signatures)),
+            "--require-bootloader",
+            "--expected-version", "1.10.5",
+            "--expected-unsigned", str(unsigned_path),
+        ]
+        if initial is not None:
+            initial_path = tmp_path / "initial.bin"
+            initial_path.write_bytes(initial)
+            args.extend(("--initial-firmware", str(initial_path)))
+        return vrs.main(args)
+
+    unsigned = build_unsigned(with_boot=True)
+    signed = sign_with(unsigned, "vend1", "vend2")
+    assert run_cli(unsigned, signed) == 0
+
+    main_only_unsigned = build_unsigned(with_boot=False)
+    main_only_signed = sign_with(main_only_unsigned, "maint1", "maint2", "vend1")
+    assert run_cli(main_only_unsigned, main_only_signed) == 1
+
+    wrong_version = build_unsigned(with_boot=True, main_ver=(1, 10, 6))
+    assert run_cli(wrong_version, sign_with(wrong_version, "vend1", "vend2")) == 1
+
+    different_unsigned = build_unsigned(with_boot=True, boot_ver=(1, 2, 1))
+    assert run_cli(unsigned, sign_with(different_unsigned, "vend1", "vend2")) == 1
+
+    assert run_cli(unsigned, signed, initial=b"tampered initial firmware") == 1
+
+
 def test_dynamic_three_of_five_vendor_threshold(tmp_path):
     from core.signature import pubkey_from_seckey
 

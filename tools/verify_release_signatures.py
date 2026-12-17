@@ -338,8 +338,20 @@ def main(argv=None):
     with open(args.upgrade, "rb") as fh:
         upgrade_bytes = fh.read()
 
+    expected_unsigned = (
+        args.expected_unsigned.read_bytes()
+        if args.expected_unsigned is not None else None
+    )
+    initial_firmware = (
+        args.initial_firmware.read_bytes()
+        if args.initial_firmware is not None else None
+    )
     res = check_signatures(upgrade_bytes, args.pubkeys, args.boot_threshold,
-                           args.main_threshold, args.provided_count)
+                           args.main_threshold, args.provided_count,
+                           require_bootloader=args.require_bootloader,
+                           expected_version=args.expected_version,
+                           expected_unsigned=expected_unsigned,
+                           initial_firmware=initial_firmware)
 
     kind = "bootloader" if res.is_bootloader else "main-firmware"
     print(f"upgrade type       : {kind}")
