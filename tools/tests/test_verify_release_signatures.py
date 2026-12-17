@@ -282,6 +282,15 @@ def test_release_finalize_workflow_uses_trusted_post_package_gate():
     assert 'build-production-firmware.sh" --prepare' in workflow
     assert '--upgrade "$FINAL_DIR/specter_upgrade_${RELEASE_TAG}.bin"' in workflow
     assert "Final release package matches the exact allowlist." in workflow
+    assert "signature_5" in workflow
+    assert "Snapshot pre-sign firmware outside the source mount" in workflow
+    assert '--require-bootloader' in workflow
+    assert '--expected-version "$VERSION"' in workflow
+    assert '--expected-unsigned "$snapshot/unsigned.bin"' in workflow
+    assert '--initial-firmware "$FINAL_DIR/initial_firmware_${RELEASE_TAG}.bin"' in workflow
+    assert 'cmp "$snapshot/initial_firmware.bin"' in workflow
+    assert '-v "$PWD:/app"' not in workflow
+
 
     policy = workflow[positions[4]:positions[5]]
     assert "docker run" not in policy
@@ -326,3 +335,103 @@ def test_production_thresholds_are_valid():
     # so this must fail on the signatures (test keys), not on "invalid key set".
     res = vrs.check_signatures(u, prod, 2, 2, provided_count=2)
     assert "invalid key set" not in res.reason
+
+
+def test_release_gate_requires_combined_upgrade_expected_version_and_snapshot():
+    unsigned = build_unsigned(with_boot=True)
+    valid = sign_with(unsigned, "vend1", "vend2")
+    options = dict(require_bootloader=True, expected_version="1.10.5",
+                   expected_unsigned=unsigned)
+    assert vrs.check_signatures(valid, TEST_PUBKEYS_C, 2, 3, 2, **options).ok
+
+    # Valid main-only signatures are not sufficient for this release workflow.
+    main_only = sign_with(build_unsigned(with_boot=False), "maint1", "maint2", "vend1")
+    res = vrs.check_signatures(main_only, TEST_PUBKEYS_C, 2, 3, 3, **options)
+    assert not res.ok and "combined" in res.reason
+
+    wrong_version = sign_with(build_unsigned(main_ver=(1, 10, 6)), "vend1", "vend2")
+    res = vrs.check_signatures(wrong_version, TEST_PUBKEYS_C, 2, 3, 2, **options)
+    assert not res.ok and "version differs" in res.reason
+
+    # Different bootloader with valid signatures and the same main version.
+    different = sign_with(build_unsigned(boot_ver=(1, 2, 1)), "vend1", "vend2")
+    res = vrs.check_signatures(different, TEST_PUBKEYS_C, 2, 3, 2, **options)
+    assert not res.ok and "unsigned snapshot" in res.reason
+
+
+def test_dynamic_three_of_five_vendor_threshold(tmp_path):
+    from core.signature import pubkey_from_seckey
+
+    keys = [n.to_bytes(32, "big") for n in range(41, 46)]
+    lines = ["static const bl_pubkey_t vendor_pubkey_list[] = {"]
+    for index, key in enumerate(keys):
+        encoded = ", ".join(f"0x{byte:02x}" for byte in pubkey_from_seckey(key))
+        lines.extend([f"// Vendor {index + 1}", "{.bytes = {" + encoded + "}},"])
+    lines += ["};", "static const bl_pubkey_t maintainer_pubkey_list[] = { };",
+              "static const int config[] = { .bootloader_sig_threshold = 3,",
+              ".main_fw_sig_threshold = 3};"]
+    config = tmp_path / "pubkeys.c"
+    config.write_text("\n".join(lines))
+    assert vrs.configured_thresholds(config) == (3, 3)
+
+    unsigned = build_unsigned()
+    message = signing_message(unsigned)
+    signed = unsigned
+    for index, key in enumerate(keys, 1):
+        signed = import_sig(signed, sign_recoverable(message, key))
+        result = vrs.check_signatures(signed, str(config), *vrs.configured_thresholds(config), index)
+        assert result.ok == (index >= 3)
+
+
+def test_initial_firmware_checks_both_complete_payloads_and_icrs():
+    from core.integritychk import BL_ICR_OFFSET_FROM_END, icr_create
+    from parse_pubkeys import get_pubkey_info
+
+    flash_base = 0x08000000
+    main_addr = 0x08020000
+    boot_addr = 0x081C0000
+    main_size = 1664 * 1024
+    boot_size = 128 * 1024
+    memory_map = b"<memory_map:lebin>" + b"\x04" + struct.pack(
+        "<III", boot_size, main_addr, main_size) + b"</memory_map:lebin>"
+    key_info = get_pubkey_info(TEST_PUBKEYS_C)
+    keys = b"".join(pubkey for role in ("vendor", "maintainer")
+                    for _, _, pubkey in key_info[role])
+    boot_payload = b"BOOT<version:tag10>" + _ver(1, 2, 0).encode() + b"</version:tag10>" + memory_map + keys
+    main_payload = b"MAIN<version:tag10>" + _ver(1, 10, 5).encode() + b"</version:tag10>"
+    sections = [
+        PayloadSection("boot", boot_payload, attributes={"bl_attr_base_addr": boot_addr,
+                                                        "bl_attr_platform": "stm32f469disco"}),
+        PayloadSection("main", main_payload, attributes={"bl_attr_base_addr": main_addr,
+                                                        "bl_attr_platform": "stm32f469disco"}),
+        SignatureSection(),
+    ]
+    unsigned = io.BytesIO()
+    _ug.write_sections(unsigned, sections)
+    unsigned = unsigned.getvalue()
+    signed = sign_with(unsigned, "vend1", "vend2")
+
+    image = bytearray(b"\xff" * (boot_addr - flash_base + boot_size - 32))
+    for address, size, payload in ((boot_addr, boot_size, boot_payload),
+                                   (main_addr, main_size, main_payload)):
+        start = address - flash_base
+        image[start:start + len(payload)] = payload
+        icr = icr_create(payload)
+        pos = start + size - BL_ICR_OFFSET_FROM_END
+        image[pos:pos + len(icr)] = icr
+
+    def verify_image(data):
+        return vrs.check_signatures(signed, TEST_PUBKEYS_C, 2, 3, 2,
+                                    require_bootloader=True,
+                                    expected_version="1.10.5",
+                                    expected_unsigned=unsigned,
+                                    initial_firmware=bytes(data))
+
+    assert verify_image(image).ok
+    for address, size in ((boot_addr, boot_size), (main_addr, main_size)):
+        start = address - flash_base
+        for offset in (start, start + size - BL_ICR_OFFSET_FROM_END):
+            altered = bytearray(image)
+            altered[offset] ^= 1
+            assert not verify_image(altered).ok
+    assert not verify_image(image + b"\x00").ok

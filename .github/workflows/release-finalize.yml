@@ -19,14 +19,13 @@ name: Release Finalization & Verification
 #     -F 'client_payload[signature_1]=<base64>' \
 #     -F 'client_payload[signature_2]=<base64>' \
 #     -F 'client_payload[signature_3]=' \
-#     -F 'client_payload[signature_4]='
+#     -F 'client_payload[signature_4]=' \
+#     -F 'client_payload[signature_5]='
 #
 # client_payload fields:
 #   release_tag  (required)  exact release tag, e.g. v1.10.5 / v1.10.5-rc2
-#   signature_1  (required)  vendor signature, Base64
-#   signature_2  (required)  vendor signature, Base64
-#   signature_3  (optional)  vendor signature, Base64
-#   signature_4  (optional)  vendor signature, Base64
+#   signature_1 ... signature_5: vendor signatures, Base64. Supply at least
+#   the configured production threshold, up to five distinct signatures.
 #
 # ---------------------------------------------------------------------------
 
@@ -58,6 +57,7 @@ jobs:
       SIG2: ${{ github.event.client_payload.signature_2 }}
       SIG3: ${{ github.event.client_payload.signature_3 }}
       SIG4: ${{ github.event.client_payload.signature_4 }}
+      SIG5: ${{ github.event.client_payload.signature_5 }}
 
     steps:
       - name: Require the master version of this workflow
@@ -95,12 +95,12 @@ jobs:
               "signature_2": os.environ.get("SIG2", ""),
               "signature_3": os.environ.get("SIG3", ""),
               "signature_4": os.environ.get("SIG4", ""),
+              "signature_5": os.environ.get("SIG5", ""),
           }
 
           errors = []
-          for name in ("signature_1", "signature_2"):
-              if not signatures[name]:
-                  errors.append(f"{name} is required.")
+          if not any(signatures.values()):
+              errors.append("At least one signature is required; the actual minimum is the production threshold.")
 
           for name, value in signatures.items():
               if not value:
@@ -124,7 +124,7 @@ jobs:
                   summary.write("\n".join(f"- {error}" for error in errors) + "\n")
               sys.exit(1)
 
-          print("Both required signature fields have valid Base64 encoding.")
+          print("Provided signature fields have valid Base64 encoding.")
           PY
 
       # trusted/ = the reviewed master checkout. With repository_dispatch this is
@@ -133,6 +133,7 @@ jobs:
       - name: Checkout trusted tooling (master)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.sha }}
           path: trusted
           submodules: recursive
           persist-credentials: false
@@ -219,28 +220,32 @@ jobs:
 
           VERSION="${RELEASE_TAG#v}"
 
-          BOOT_THRESHOLD="$(
-            sed -n \
-              's/.*\.bootloader_sig_threshold = \([0-9][0-9]*\).*/\1/p' \
-              bootloader/keys/production/pubkeys.c |
-            tail -1
-          )"
-
-          MAIN_THRESHOLD="$(
-            sed -n \
-              's/.*\.main_fw_sig_threshold = \([0-9][0-9]*\).*/\1/p' \
-              bootloader/keys/production/pubkeys.c |
-            tail -1
-          )"
-
-          if [ -z "$BOOT_THRESHOLD" ] || [ -z "$MAIN_THRESHOLD" ]; then
-            echo "ERROR: Could not determine signature thresholds."
+          # Bind the candidate's key configuration to the trusted checkout
+          # before building; the final verifier re-reads the trusted thresholds.
+          TRUSTED_KEYS="$GITHUB_WORKSPACE/trusted/bootloader/keys/production/pubkeys.c"
+          if ! cmp -s bootloader/keys/production/pubkeys.c "$TRUSTED_KEYS"; then
+            echo "ERROR: release key configuration differs from trusted master."
             exit 1
           fi
-
-          if [ "$BOOT_THRESHOLD" -gt 4 ]; then
-            echo "ERROR: Production threshold is now >4."
-            echo "This workflow currently accepts at most four signatures via repository_dispatch."
+          THRESHOLDS="$(
+            cd "$GITHUB_WORKSPACE"
+            python3 -c 'import sys; sys.path.insert(0, "trusted/tools"); from verify_release_signatures import configured_thresholds; print(*configured_thresholds(sys.argv[1]))' "$TRUSTED_KEYS"
+          )"
+          read -r BOOT_THRESHOLD MAIN_THRESHOLD <<< "$THRESHOLDS"
+          if [[ ! "$BOOT_THRESHOLD" =~ ^[1-9][0-9]*$ || ! "$MAIN_THRESHOLD" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: invalid configured signature threshold."
+            exit 1
+          fi
+          if (( BOOT_THRESHOLD > 5 )); then
+            echo "ERROR: production bootloader threshold exceeds five signature inputs."
+            exit 1
+          fi
+          count=0
+          for sig in "$SIG1" "$SIG2" "$SIG3" "$SIG4" "$SIG5"; do
+            if [[ -n "$sig" ]]; then count=$((count + 1)); fi
+          done
+          if (( count < BOOT_THRESHOLD )); then
+            echo "ERROR: provided $count signatures; production policy requires $BOOT_THRESHOLD."
             exit 1
           fi
 
@@ -266,6 +271,18 @@ jobs:
         shell: bash
         run: bash "$GITHUB_WORKSPACE/trusted/tools/build-production-firmware.sh"
 
+      - name: Snapshot pre-sign firmware outside the source mount
+        shell: bash
+        run: |
+          set -euo pipefail
+          snapshot="$RUNNER_TEMP/specter-release-snapshot"
+          mkdir -m 700 "$snapshot"
+          cp release/initial_firmware.bin "$snapshot/initial_firmware.bin"
+          cp release/specter_upgrade_unsigned.bin "$snapshot/unsigned.bin"
+          cmp release/specter_upgrade.bin "$snapshot/unsigned.bin"
+          cp -r release/meta "$snapshot/meta"
+          cp build.log "$snapshot/build.log"
+
       - name: Verify release tag matches firmware version
         shell: bash
         run: |
@@ -274,7 +291,8 @@ jobs:
           DUMP="$(
             docker run --rm \
               --platform linux/amd64 \
-              -v "$PWD:/app" \
+              --network none \
+              -v "$PWD:/app:ro" \
               specter-reproducible \
               python3 ./bootloader/tools/upgrade-generator.py \
                 dump ./release/specter_upgrade.bin
@@ -300,42 +318,38 @@ jobs:
           fi
 
           BEFORE_MESSAGE="$(
-            docker run --rm \
-              --platform linux/amd64 \
-              -v "$PWD:/app" \
-              specter-reproducible \
-              python3 ./bootloader/tools/upgrade-generator.py \
-                message ./release/specter_upgrade.bin
+            cd "$GITHUB_WORKSPACE"
+            python3 trusted/bootloader/tools/upgrade-generator.py message \
+              "$RUNNER_TEMP/specter-release-snapshot/unsigned.bin"
           )"
-
-          printf '%s\n' "$BEFORE_MESSAGE" \
-            > release/meta/signing-message-before.txt
-
+          if [[ ! "$BEFORE_MESSAGE" =~ ^[a-z0-9.-]{8,90}$ ]]; then
+            echo "ERROR: invalid trusted signing message"
+            exit 1
+          fi
+          printf '%s\n' "$BEFORE_MESSAGE" > release/meta/signing-message-before.txt
+          printf '%s\n' "$BEFORE_MESSAGE" > "$RUNNER_TEMP/specter-release-snapshot/message.txt"
           echo "SIGNING_MESSAGE=$BEFORE_MESSAGE" >> "$GITHUB_ENV"
 
       - name: Import external vendor signatures
+        working-directory: ${{ github.workspace }}
         shell: bash
         run: |
           set -euo pipefail
 
           COUNT=0
+          snapshot="$RUNNER_TEMP/specter-release-snapshot"
+          cp "$snapshot/unsigned.bin" "$snapshot/signed.bin"
 
-          for SIG in "$SIG1" "$SIG2" "$SIG3" "$SIG4"; do
+          for SIG in "$SIG1" "$SIG2" "$SIG3" "$SIG4" "$SIG5"; do
             if [ -z "$SIG" ]; then
               continue
             fi
 
             SIGNATURE_INDEX=$((COUNT + 1))
-            IMPORT_LOG="release/meta/signature-import-${SIGNATURE_INDEX}.log"
-            if ! docker run --rm \
-              --platform linux/amd64 \
-              -v "$PWD:/app" \
-              specter-reproducible \
-              python3 ./bootloader/tools/upgrade-generator.py \
-                import-sig \
-                -s "$SIG" \
-                ./release/specter_upgrade.bin \
-              > "$IMPORT_LOG" 2>&1; then
+            IMPORT_LOG="source/release/meta/signature-import-${SIGNATURE_INDEX}.log"
+            if ! python3 trusted/bootloader/tools/upgrade-generator.py \
+                import-sig -s "$SIG" "$snapshot/signed.bin" \
+                > "$IMPORT_LOG" 2>&1; then
               cat "$IMPORT_LOG"
               {
                 echo "## ❌ Signature $SIGNATURE_INDEX could not be imported"
@@ -344,6 +358,7 @@ jobs:
               } >> "$GITHUB_STEP_SUMMARY"
               exit 1
             fi
+            printf 'Signature %s imported successfully.\n' "$SIGNATURE_INDEX" >> "$IMPORT_LOG"
             cat "$IMPORT_LOG"
 
             COUNT=$((COUNT + 1))
@@ -357,6 +372,8 @@ jobs:
             exit 1
           fi
 
+          [[ -f source/release/specter_upgrade.bin && ! -L source/release/specter_upgrade.bin ]]
+          cp "$snapshot/signed.bin" source/release/specter_upgrade.bin
           echo "PROVIDED_SIG_COUNT=$COUNT" >> "$GITHUB_ENV"
 
       - name: Verify signing did not modify firmware payload
@@ -364,18 +381,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          BEFORE_MESSAGE="$(
-            cat release/meta/signing-message-before.txt
-          )"
-
+          BEFORE_MESSAGE="$(cat "$RUNNER_TEMP/specter-release-snapshot/message.txt")"
           AFTER_MESSAGE="$(
-            docker run --rm \
-              --platform linux/amd64 \
-              -v "$PWD:/app" \
-              specter-reproducible \
-              python3 ./bootloader/tools/upgrade-generator.py \
-                message \
-                ./release/specter_upgrade.bin
+            cd "$GITHUB_WORKSPACE"
+            python3 trusted/bootloader/tools/upgrade-generator.py message \
+              source/release/specter_upgrade.bin
           )"
 
           printf '%s\n' "$AFTER_MESSAGE" \
@@ -399,7 +409,8 @@ jobs:
           # for the gate that actually decides pass/fail.
           docker run --rm \
             --platform linux/amd64 \
-            -v "$PWD:/app" \
+            --network none \
+            -v "$PWD:/app:ro" \
             specter-reproducible \
             python3 ./bootloader/tools/introspect-binary.py \
               --type upgrade \
@@ -416,7 +427,8 @@ jobs:
 
           docker run --rm \
             --platform linux/amd64 \
-            -v "$PWD:/app" \
+            --network none \
+            -v "$PWD:/app:ro" \
             specter-reproducible \
             python3 ./bootloader/tools/upgrade-generator.py \
               dump \
@@ -430,128 +442,14 @@ jobs:
 
           docker run --rm \
             --platform linux/amd64 \
-            -v "$PWD:/app" \
+            --network none \
+            -v "$PWD:/app:ro" \
             specter-reproducible \
             python3 ./bootloader/tools/introspect-binary.py \
               --type initial \
               --pubkeys ./bootloader/keys/production/pubkeys.c \
               ./release/initial_firmware.bin \
             | tee release/introspection-initial.txt
-
-      - name: Validate initial firmware integrity check record
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # Real structural validation of the ICR at the end of
-          # initial_firmware.bin: magic, supported struct revision, and the
-          # record's own CRC32. Full payload-CRC validation needs the memory
-          # map and is left to dedicated bootloader tooling.
-          VERSION="$VERSION" python3 - <<'PY' | tee release/meta/icr-check.txt
-          import os, struct, sys, zlib
-
-          data = open("release/initial_firmware.bin", "rb").read()
-          if len(data) < 32:
-              print("ERROR: initial firmware too small to contain an ICR")
-              sys.exit(1)
-
-          icr = data[-32:]
-          (magic, struct_rev, pl_ver,
-           main_size, main_crc, aux_size, aux_crc, struct_crc) = struct.unpack("<8I", icr)
-
-          if magic != 0x47544E49:  # "INTG" little-endian
-              print(f"ERROR: ICR magic mismatch: 0x{magic:08x}")
-              sys.exit(1)
-
-          if struct_rev != 1:
-              print(f"ERROR: unsupported ICR struct revision: {struct_rev}")
-              sys.exit(1)
-
-          calc_crc = zlib.crc32(icr[:28]) & 0xffffffff
-          if calc_crc != struct_crc:
-              print(f"ERROR: ICR self-CRC invalid "
-                    f"(stored 0x{struct_crc:08x}, computed 0x{calc_crc:08x})")
-              sys.exit(1)
-
-          major = pl_ver // 100_000_000
-          minor = pl_ver // 100_000 % 1000
-          patch = pl_ver // 100 % 1000
-          rc = pl_ver % 100
-          icr_ver = f"{major}.{minor}.{patch}" + ("" if rc == 99 else f"-rc{rc}")
-
-          print(f"ICR OK: struct_rev={struct_rev} payload_version={icr_ver} "
-                f"main_size={main_size} self_crc=0x{struct_crc:08x}")
-
-          want = os.environ.get("VERSION", "")
-          if want and icr_ver != want:
-              print(f"ERROR: ICR payload version ({icr_ver}) does not match "
-                    f"release tag version ({want}).")
-              sys.exit(1)
-          PY
-
-      - name: Verify expected production keys are present in initial firmware
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          import sys
-
-          trusted_root = Path(os.environ["GITHUB_WORKSPACE"]) / "trusted"
-          tools = trusted_root / "bootloader/tools"
-          sys.path.insert(0, str(tools))
-
-          from parse_pubkeys import get_pubkey_info
-
-          pubkeys_path = trusted_root / "bootloader/keys/production/pubkeys.c"
-          binary_path = Path("release/initial_firmware.bin")
-
-          info = get_pubkey_info(str(pubkeys_path))
-          binary = binary_path.read_bytes()
-
-          expected = {}
-
-          for key_type in ("vendor", "maintainer"):
-              for owner, fingerprint, pubkey in info[key_type]:
-                  if pubkey not in expected:
-                      expected[pubkey] = {
-                          "owner": owner,
-                          "fingerprint": fingerprint,
-                          "types": set(),
-                      }
-
-                  expected[pubkey]["types"].add(key_type)
-
-          missing = []
-
-          print(f"Checking {len(expected)} unique production public keys are "
-                f"present as byte sequences in the image:")
-
-          for pubkey, meta in expected.items():
-              types = "/".join(sorted(meta["types"]))
-
-              if pubkey in binary:
-                  print(
-                      f"OK: {meta['owner']} "
-                      f"({types}) {meta['fingerprint']}"
-                  )
-              else:
-                  missing.append(meta)
-                  print(
-                      f"MISSING: {meta['owner']} "
-                      f"({types}) {meta['fingerprint']}"
-                  )
-
-          if missing:
-              print("ERROR: Not all expected production keys are present in the image.")
-              sys.exit(1)
-
-          print("All expected production keys are present in the image.")
-          print("NOTE: this confirms presence only, not that they form the "
-                "bootloader's effective active key set / thresholds.")
-          PY
 
       - name: Prepare final release files and SHA-256 manifest
         shell: bash
@@ -564,6 +462,12 @@ jobs:
             exit 1
           fi
           mkdir -p "$FINAL_DIR/verification/meta"
+          [[ -d release && ! -L release && -d release/meta && ! -L release/meta ]]
+          for file in release/specter_upgrade.bin release/initial_firmware.bin \
+              release/specter_upgrade_unsigned.bin release/introspection-upgrade.txt \
+              release/introspection-initial.txt release/upgrade-dump.txt build.log release/meta/*; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+          done
 
           cp release/specter_upgrade.bin \
             "$FINAL_DIR/specter_upgrade_${RELEASE_TAG}.bin"
@@ -573,7 +477,7 @@ jobs:
 
           # The unsigned upgrade is a reproducibility artifact, not part of the
           # signed release. Keep it out of final-release/sha256.txt so that
-          # manifest only covers files that carry the vendor signatures.
+          # manifest covers the signed upgrade and the snapshot-bound initial image.
           cp release/specter_upgrade_unsigned.bin \
             "$FINAL_DIR/verification/specter_upgrade_unsigned_${RELEASE_TAG}.bin"
 
@@ -609,11 +513,24 @@ jobs:
             exit 1
           fi
 
+          snapshot="$RUNNER_TEMP/specter-release-snapshot"
+          cmp "$snapshot/initial_firmware.bin" "$FINAL_DIR/initial_firmware_${RELEASE_TAG}.bin"
+          cmp "$snapshot/unsigned.bin" "$FINAL_DIR/verification/specter_upgrade_unsigned_${RELEASE_TAG}.bin"
+          cmp "$snapshot/signed.bin" "$FINAL_DIR/specter_upgrade_${RELEASE_TAG}.bin"
+          cmp "$snapshot/build.log" "$FINAL_DIR/verification/build.log"
+          for file in "$snapshot"/meta/*; do
+            cmp "$file" "$FINAL_META/${file##*/}"
+          done
+          cmp "$snapshot/message.txt" "$FINAL_META/signing-message-before.txt"
+          cmp "$snapshot/message.txt" "$FINAL_META/signing-message-after.txt"
+
           if ! python3 trusted/tools/verify_release_signatures.py \
             --upgrade "$FINAL_DIR/specter_upgrade_${RELEASE_TAG}.bin" \
             --pubkeys trusted/bootloader/keys/production/pubkeys.c \
-            --boot-threshold "$BOOT_THRESHOLD" \
-            --main-threshold "$MAIN_THRESHOLD" \
+            --require-bootloader \
+            --expected-version "$VERSION" \
+            --expected-unsigned "$snapshot/unsigned.bin" \
+            --initial-firmware "$FINAL_DIR/initial_firmware_${RELEASE_TAG}.bin" \
             --provided-count "$PROVIDED_SIG_COUNT" \
             > "$FINAL_META/vendor-policy-check.txt" 2>&1; then
             cat "$FINAL_META/vendor-policy-check.txt"
@@ -655,7 +572,6 @@ jobs:
               "verification/meta/upgrade-dump-before.txt",
               "verification/meta/signing-message-before.txt",
               "verification/meta/signing-message-after.txt",
-              "verification/meta/icr-check.txt",
               "verification/meta/vendor-policy-check.txt",
           }
           expected_files.update(
@@ -720,7 +636,7 @@ jobs:
                   "source-commit.txt", "submodules.txt", "production-pubkeys.sha256",
                   "production-keys.txt", "upgrade-dump-before.txt",
                   "signing-message-before.txt", "signing-message-after.txt",
-                  "icr-check.txt", "vendor-policy-check.txt",
+                  "vendor-policy-check.txt",
               )
           )
           expected.update(
@@ -783,8 +699,8 @@ jobs:
             echo "- Key set valid: thresholds within [1, number of eligible keys]"
             echo "- Bootloader policy enforced by the **master** copy of \`verify_release_signatures.py\`: >= $BOOT_THRESHOLD valid **vendor** signatures"
             echo "- Cross-checked with \`introspect-binary.py\` (from the release tag, non-authoritative)"
-            echo "- \`initial_firmware.bin\` ICR structurally valid (magic, revision, self-CRC, version)"
-            echo "- Expected production public keys present in \`initial_firmware.bin\`"
+            echo "- Initial firmware matches the pre-sign snapshot and both signed payloads; both complete ICRs verified"
+            echo "- Expected production public keys present in the signed bootloader payload (presence check, not an active-key-set proof)"
             echo "- \`final-release/sha256.txt\` covers the signed upgrade + initial firmware (the unsigned reproducibility build is under \`verification/\`)"
             echo ""
 
