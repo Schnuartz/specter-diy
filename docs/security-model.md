@@ -88,14 +88,18 @@ After the initial installation, the device only accepts signed firmware:
 The **initial** installation is the trust-critical step, because the
 bootloader is not installed at the factory — you flash it yourself:
 
-1. Verify the PGP signature of `sha256.signed.txt`. Since v1.10.3 the
-   hash file is signed with the **"Specter Signer 2026"** key,
-   controlled by k9ert
-   (fingerprint `9DC3 3CA8 3058 9DE3 B322 5C26 EEF5 756B 2EA4 2349`,
-   available from the
-   [Ubuntu keyserver](http://keyserver.ubuntu.com/pks/lookup?op=get&search=0x9dc33ca830589de3b3225c26eef5756b2ea42349)).
-   Older releases were signed with [Stepan's release
-   key](https://stepansnigirev.com/ss-specter-release.asc).
+1. Verify the PGP signature of `sha256.signed.txt`. The signing key varies
+   by release — check the release notes for which one applies:
+   - **v1.10.5**: Mike Tolkachev (@miketlk), fingerprint
+     `F2DB C4C6 14C1 13E2 B15F 879A DD5C 1264 EBD6 45BE`, key at
+     <https://github.com/miketlk.gpg> (also listed in
+     [SECURITY.md](https://github.com/cryptoadvance/specter-diy/blob/master/SECURITY.md)).
+   - **v1.10.3–v1.10.4**: the **"Specter Signer 2026"** key, controlled by
+     k9ert (fingerprint `9DC3 3CA8 3058 9DE3 B322 5C26 EEF5 756B 2EA4 2349`,
+     available from the
+     [Ubuntu keyserver](http://keyserver.ubuntu.com/pks/lookup?op=get&search=0x9dc33ca830589de3b3225c26eef5756b2ea42349)).
+   - **Older releases**: [Stepan's release
+     key](https://stepansnigirev.com/ss-specter-release.asc).
 2. Verify the hash of `initial_firmware_<version>.bin` against the signed
    hash file.
 3. Flash from a computer you trust.
@@ -161,12 +165,12 @@ enabling readout protection (see "Readout and write protection").
 
 Brute-force protection is enforced on the device:
 
-- At most **10 PIN attempts** are allowed; afterwards the device wipes
-  itself. Note: in the current implementation the attempt counter is
-  decremented and persisted *before* the PIN is checked, so the 10th
-  attempt already triggers the wipe without verifying the PIN first —
-  effectively 9 verification attempts instead of the intended 10 (fail-safe
-  direction; a correct PIN entered on the 10th attempt still wipes).
+- At most **10 PIN attempts** are allowed. The counter is decremented and
+  persisted before each PIN check; the correct 10th PIN still unlocks, while
+  an incorrect 10th PIN wipes the device.
+- If the device boots with an exhausted counter (`<= 0`), it wipes without
+  performing another PIN check. Thus a power cut after consuming the last
+  attempt cannot create an additional attempt.
 - The PIN check is an HMAC keyed with the internal secret, so the PIN
   cannot be brute-forced offline from flash contents alone.
 - The PIN state file is authenticated; tampering with it triggers a wipe
