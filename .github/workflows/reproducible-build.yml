@@ -198,20 +198,28 @@ jobs:
 
           COMMIT="$(git rev-parse HEAD)"
 
-          RELEASE_TAG="${BUILD_REF#refs/tags/}"
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
-            RELEASE_TAG="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+          # A release command must refer to an existing tag on the exact build
+          # commit and match the actual main firmware version. Untagged builds
+          # remain useful for reproducibility, but cannot be finalized yet.
+          MAIN_VERSION="$(docker run --rm --platform linux/amd64 --network none \
+            -v "$PWD:/app:ro" specter-reproducible \
+            python3 ./bootloader/tools/upgrade-generator.py dump ./release/specter_upgrade.bin \
+            | awk '/^SECTION "main"/{section=1} section&&/^  version:/{print $2; exit}')"
+          if [[ ! "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            echo "ERROR: cannot derive a valid release version from the built main firmware."
+            exit 1
           fi
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
-            MAIN_VERSION="$(docker run --rm --platform linux/amd64 --network none \
-              -v "$PWD:/app:ro" specter-reproducible \
-              python3 ./bootloader/tools/upgrade-generator.py dump ./release/specter_upgrade.bin \
-              | awk '/^SECTION "main"/{section=1} section&&/^  version:/{print $2; exit}')"
-            if [[ ! "$MAIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
-              echo "ERROR: cannot derive a valid release version from the built main firmware."
-              exit 1
-            fi
-            RELEASE_TAG="v$MAIN_VERSION"
+          RELEASE_TAG="v$MAIN_VERSION"
+          REQUESTED_TAG="${BUILD_REF#refs/tags/}"
+          if [[ "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ && "$REQUESTED_TAG" != "$RELEASE_TAG" ]]; then
+            echo "ERROR: requested release tag does not match the built main firmware version."
+            exit 1
+          fi
+          TAG_COMMIT="$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}" 2>/dev/null || true)"
+          if [[ "$TAG_COMMIT" == "$COMMIT" ]]; then
+            FINALIZABLE=true
+          else
+            FINALIZABLE=false
           fi
 
           KEYSET_HASH="$(
@@ -292,18 +300,27 @@ jobs:
             echo ""
             echo "Reproducible unsigned firmware build completed successfully."
             echo ""
-            echo "➡️ **Next step:** dispatch the release-finalization workflow with the reviewed tag and vendor signatures."
-            echo ""
-            echo '```bash'
-            echo 'gh api repos/cryptoadvance/specter-diy/dispatches \'
-            echo '  -f event_type=release-finalize \'
-            echo "  -F \"client_payload[release_tag]=$RELEASE_TAG\" \\"
-            echo '  -F "client_payload[signature_1]=<base64>" \'
-            echo '  -F "client_payload[signature_2]=<base64>" \'
-            echo '  -F "client_payload[signature_3]=<base64>" \'
-            echo '  -F "client_payload[signature_4]=<base64>"'
-            echo '```'
-            echo "Provide at least $BOOT_THRESHOLD valid vendor signatures. Omit unused signature fields. The finalizer rebuilds the selected tag and verifies the signatures against the exact firmware message."
+            if [[ "$FINALIZABLE" == true && "$BOOT_THRESHOLD" -le 5 ]]; then
+              echo "➡️ **Next step:** dispatch the release-finalization workflow with the reviewed tag and vendor signatures."
+              echo ""
+              echo '```bash'
+              printf '%s\n' "gh api repos/$GITHUB_REPOSITORY/dispatches \\"
+              echo '  -f event_type=release-finalize \'
+              echo "  -F \"client_payload[release_tag]=$RELEASE_TAG\" \\"
+              for ((i=1; i<=BOOT_THRESHOLD; i++)); do
+                if (( i < BOOT_THRESHOLD )); then
+                  printf '%s\n' "  -F \"client_payload[signature_$i]=<base64>\" \\"
+                else
+                  printf '  -F "client_payload[signature_%s]=<base64>"\n' "$i"
+                fi
+              done
+              echo '```'
+              echo "Provide at least $BOOT_THRESHOLD valid vendor signatures (up to five). The finalizer rebuilds the exact tagged commit and verifies the signatures."
+            elif [[ "$FINALIZABLE" == true ]]; then
+              echo "**Not ready for finalization:** The finalizer supports up to five signatures; update its dispatch interface first."
+            else
+              echo "**Not ready for finalization:** $RELEASE_TAG does not exist on this exact commit. Create or review the correct tag first; no finalization command is generated."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload reproducible build artifacts

@@ -37,6 +37,10 @@ case "$1" in
   build) exit 0 ;;
   run)
     [[ " $* " == *" --network none "* ]]
+    if [[ " $* " == *" upgrade-generator.py dump "* || " $* " == *"/upgrade-generator.py dump "* ]]; then
+      printf 'SECTION "main"\n  version: 1.2.3\n'
+      exit 0
+    fi
     [[ " $* " == *" ./build_firmware.sh main bootloader assemble ownership "* ]]
     case "${BUILD_CASE:-ok}" in
       fail) exit 1 ;;
@@ -169,4 +173,39 @@ fixture metadata_symlink
 prepare_metadata
 ln -s ../specter_upgrade.bin release/meta/signing-message.txt
 reject
-echo 'Shared unsigned production build contract passed'
+# Execute the actual workflow summary script against a repository fixture.
+# Its command is only actionable for a real tag on this commit, and must
+# address the repository where the workflow ran (including a test fork).
+summary_script="$root/summary.sh"
+awk '
+  /name: Create reproducible build summary/ { in_step=1; next }
+  in_step && /name: Upload reproducible build artifacts/ { exit }
+  in_step && /run: \|/ { in_script=1; next }
+  in_script { sub(/^          /, ""); print }
+' "$workflow" > "$summary_script"
+fixture release_summary
+prepare_metadata
+bash "$script"
+printf 'test message\n' > release/meta/signing-message.txt
+export GITHUB_REPOSITORY=example/test-fork BOOT_THRESHOLD=3 MAIN_THRESHOLD=3
+export GITHUB_STEP_SUMMARY="$root/summary.txt" BUILD_REF=""
+bash "$summary_script"
+grep -Fq 'Not ready for finalization' "$GITHUB_STEP_SUMMARY"
+! grep -Fq 'gh api repos/' "$GITHUB_STEP_SUMMARY"
+git tag v1.2.3
+: > "$GITHUB_STEP_SUMMARY"
+bash "$summary_script"
+grep -Fq 'gh api repos/example/test-fork/dispatches' "$GITHUB_STEP_SUMMARY"
+grep -Fq 'client_payload[signature_3]' "$GITHUB_STEP_SUMMARY"
+! grep -Fq 'client_payload[signature_4]' "$GITHUB_STEP_SUMMARY"
+: > "$GITHUB_STEP_SUMMARY"
+if BUILD_REF=v1.2.4 bash "$summary_script"; then
+  echo "Unexpected finalization for mismatched tag" >&2
+  exit 1
+fi
+git -c user.name=Test -c user.email=test@example.invalid commit --allow-empty -qm 'different commit'
+: > "$GITHUB_STEP_SUMMARY"
+bash "$summary_script"
+grep -Fq 'Not ready for finalization' "$GITHUB_STEP_SUMMARY"
+! grep -Fq 'gh api repos/' "$GITHUB_STEP_SUMMARY"
+echo 'Shared unsigned production build contract passed' 
