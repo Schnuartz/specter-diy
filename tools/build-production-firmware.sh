@@ -171,16 +171,15 @@ if [[ -e build.log || -L build.log ]]; then
   echo "Build container created an unexpected build log" >&2
   exit 1
 fi
+cp -- "$build_log" build.log
 if [[ "$docker_status" -ne 0 ]]; then
-  cp -- "$build_log" build.log
   exit "$docker_status"
 fi
 
 assert_release_root build-output
 validate_metadata_files
 validate_build_inputs
-after_snapshot="$(tracked_tree_snapshot)"
-if [[ "$after_snapshot" != "$source_snapshot" ]]; then
+if [[ "$(tracked_tree_snapshot)" != "$source_snapshot" ]]; then
   echo "Source files changed during the production build" >&2
   exit 1
 fi
@@ -188,7 +187,6 @@ if [[ "$(sha256sum "${metadata_paths[@]}")" != "$metadata_snapshot" ]]; then
   echo "Build metadata changed during the production build" >&2
   exit 1
 fi
-cp -- "$build_log" build.log
 [[ -f build.log && ! -L build.log && -s build.log ]]
 
 for artifact in initial_firmware.bin specter_upgrade.bin specter_upgrade_unsigned.bin; do

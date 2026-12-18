@@ -300,7 +300,7 @@ jobs:
             echo ""
             echo "Reproducible unsigned firmware build completed successfully."
             echo ""
-            if [[ "$FINALIZABLE" == true && "$BOOT_THRESHOLD" -le 5 ]]; then
+            if [[ "$FINALIZABLE" == true && "$BOOT_THRESHOLD" -le 4 ]]; then
               echo "➡️ **Next step:** dispatch the release-finalization workflow with the reviewed tag and vendor signatures."
               echo ""
               echo '```bash'
@@ -315,9 +315,9 @@ jobs:
                 fi
               done
               echo '```'
-              echo "Provide at least $BOOT_THRESHOLD valid vendor signatures (up to five). The finalizer rebuilds the exact tagged commit and verifies the signatures."
+              echo "Provide at least $BOOT_THRESHOLD valid vendor signatures (up to four). The finalizer rebuilds the exact tagged commit and verifies the signatures."
             elif [[ "$FINALIZABLE" == true ]]; then
-              echo "**Not ready for finalization:** The finalizer supports up to five signatures; update its dispatch interface first."
+              echo "**Not ready for finalization:** The finalizer supports up to four signatures; update its dispatch interface first."
             else
               echo "**Not ready for finalization:** $RELEASE_TAG does not exist on this exact commit. Create or review the correct tag first; no finalization command is generated."
             fi

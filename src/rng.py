@@ -69,8 +69,9 @@ def _looks_dead(data):
     failure mode where the peripheral stops responding, which is currently
     silent.
 
-    The check is skipped for very small requests, where a repeated byte can
-    occur legitimately and is not evidence of failure.
+    Callers should provide a sufficiently large health-check buffer. The
+    public get_random_bytes() API samples at least 16 bytes even when the
+    caller requests fewer.
     """
     n = len(data)
     if n < 4:
@@ -95,7 +96,15 @@ def _looks_dead(data):
 # we can generate bytes using it as well
 def get_random_bytes(nbytes):
     global entropy_pool
-    d = get_trng_bytes(nbytes)
+    if nbytes < 0:
+        raise ValueError("nbytes must not be negative")
+    if nbytes == 0:
+        return b""
+
+    # A one-byte request is too short to detect a stalled peripheral. Always
+    # sample a 16-byte block for the health check and entropy pool, then return
+    # only the requested number of bytes to the caller.
+    d = get_trng_bytes(max(nbytes, 16))
     if _looks_dead(d):
         raise RNGError("TRNG returned no entropy")
     feed(d)
