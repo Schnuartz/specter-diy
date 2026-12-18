@@ -6,6 +6,16 @@ Release builds (`./build_firmware.sh`) embed no clone-local provenance at all: t
 
 **Historical note:** this does not retroactively change the published `v1.10.3` tag or its binaries, whose hash still depends on the git metadata embedded when that release was built.
 
+The production workflow checks tracked and non-ignored untracked source files before and after the container build, including initialized submodules. This detects persistent working-tree changes during the build. It does not detect a file that is modified and restored between snapshots, or changes to local Git metadata/configuration; the workflow therefore also starts from clean, isolated checkouts and only builds commits on reviewed master history.
+
+## GitHub release signing workflow
+
+For a production release, run the **Reproducible Firmware Build** workflow for the reviewed tag on `master`. Its summary includes the exact firmware signing message and, when the tag points to that build commit, a `repository_dispatch` command for the required vendor signatures. The dispatch token needs `contents: write` on the repository.
+
+The **Release Finalization & Verification** workflow checks that the tag is on reviewed `master` history, rebuilds that exact commit with the trusted build helper from `master`, and imports the supplied signatures. A verifier from `master` enforces the production signing policy. The final package is compared with the pre-sign build snapshot, and the workflow creates a SHA-256 manifest and uploads the package as a GitHub Actions artifact. It does not publish a GitHub Release.
+
+The release is complete only after an authorized release operator signs `sha256.txt` offline with GPG and verifies that signature. Keep the private GPG key off GitHub Actions. The finalization summary lists this remaining manual step.
+
 From the root of the repository:
 
 1. Set up bootloader to use production keys:
