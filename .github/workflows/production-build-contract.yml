@@ -15,7 +15,6 @@ on:
       - 'makefile'
       - '.github/workflows/production-build-contract.yml'
       - '.github/workflows/reproducible-build.yml'
-      - '.github/workflows/release-finalize.yml'
   push:
     branches: [master]
     paths:
@@ -31,7 +30,6 @@ on:
       - 'makefile'
       - '.github/workflows/production-build-contract.yml'
       - '.github/workflows/reproducible-build.yml'
-      - '.github/workflows/release-finalize.yml'
 
 permissions:
   contents: read
